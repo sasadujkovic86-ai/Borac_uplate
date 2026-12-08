@@ -1,0 +1,94 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function admin() {
+      return signedIn()
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == "admin";
+    }
+
+    function assigned(groupId) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid)/assignments/$(groupId));
+    }
+
+    function legacyCanRecord(groupId) {
+      return assigned(groupId)
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)/assignments/$(groupId)).data.canRecord == true;
+    }
+
+    function canRecord(groupId) {
+      return admin()
+        || (legacyCanRecord(groupId)
+          && (!('coachIds' in get(/databases/$(database)/documents/groups/$(groupId)).data)
+            || request.auth.uid in get(/databases/$(database)/documents/groups/$(groupId)).data.coachIds));
+    }
+
+    function validGroup() {
+      return request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.coachIds is list
+        && request.resource.data.coachIds.size() > 0;
+    }
+
+    match /users/{userId} {
+      allow read: if admin() || (signedIn() && request.auth.uid == userId);
+      allow write: if false;
+
+      match /assignments/{groupId} {
+        allow read: if admin() || (signedIn() && request.auth.uid == userId);
+        allow write: if admin();
+      }
+    }
+
+    match /groups/{groupId} {
+      allow read: if admin() || assigned(groupId);
+      allow create, update: if admin() && validGroup();
+      allow delete: if admin();
+
+      match /people/{personId} {
+        allow read: if admin() || assigned(groupId);
+        allow create: if (admin() || canRecord(groupId))
+          && request.resource.data.name is string
+          && request.resource.data.name.size() > 0
+          && request.resource.data.monthlyAmount is number
+          && request.resource.data.monthlyAmount >= 0
+          && request.resource.data.active is bool;
+        allow update: if admin()
+          || (canRecord(groupId)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["name", "monthlyAmount"])
+            && request.resource.data.name is string
+            && request.resource.data.name.size() > 0
+            && request.resource.data.monthlyAmount is number
+            && request.resource.data.monthlyAmount >= 0);
+        allow delete: if admin();
+
+        match /payments/{month} {
+          allow read, write: if admin();
+        }
+      }
+
+      match /monthlyPayments/{month} {
+        allow read, write: if admin();
+      }
+
+      match /monthlyPayments/{month}/payments/{personId} {
+        allow read: if admin() || assigned(groupId);
+        allow create, update: if canRecord(groupId)
+          && request.resource.data.month == month
+          && request.resource.data.groupId == groupId
+          && request.resource.data.personId == personId
+          && request.resource.data.amount is number
+          && request.resource.data.amount > 0
+          && request.resource.data.amount <= 100000000
+          && request.resource.data.paidAt is timestamp
+          && request.resource.data.note is string
+          && request.resource.data.updatedBy == request.auth.uid;
+        allow delete: if admin();
+      }
+    }
+  }
+}
