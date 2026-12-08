@@ -35,6 +35,8 @@ const state = {
   user: null,
   profile: null,
   users: [],
+  userGroupNames: null,
+  userGroupNamesError: "",
   groups: [],
   selectedGroupId: null,
   page: "groups",
@@ -260,12 +262,17 @@ function renderUsersPage() {
           <button class="primary" data-action="new-user">Kreiraj korisnika</button>
         </div>
         <div class="user-list">
-          ${state.users.filter((user) => user.role !== "admin").map((user) => `
-            <article class="user-row">
+          ${state.users.filter((user) => user.role !== "admin").map((user) => {
+            const groupNames = state.userGroupNames?.get(user.id);
+            const groupLabel = groupNames
+              ? (groupNames.length ? `Grupe: ${escapeHtml(groupNames.join(", "))}` : "Nema dodijeljene grupe")
+              : (state.userGroupNamesError ? "Dodijeljene grupe nisu učitane" : "Učitavanje dodijeljenih grupa...");
+            return `<article class="user-row">
               <div class="avatar">${escapeHtml((user.name || "U").slice(0, 1).toUpperCase())}</div>
-              <div class="user-row-main"><strong>${escapeHtml(user.name)}</strong><span>${escapeHtml(user.email)}</span></div>
+              <div class="user-row-main"><strong>${escapeHtml(user.name)}</strong><span>${escapeHtml(user.email)}</span><small class="user-assigned-groups">${groupLabel}</small></div>
               <button class="secondary" data-action="edit-access" data-id="${escapeHtml(user.id)}">Uredi grupe i prava</button>
-            </article>`).join("") || `<p class="empty-cell">Još nema korisničkih naloga.</p>`}
+            </article>`;
+          }).join("") || `<p class="empty-cell">Još nema korisničkih naloga.</p>`}
         </div>
       </div>
     </section>`;
@@ -342,6 +349,8 @@ function renderModal() {
 }
 
 async function loadAdminData() {
+  state.userGroupNames = null;
+  state.userGroupNamesError = "";
   const [groupsSnapshot, usersSnapshot] = await Promise.all([
     getDocs(collection(state.db, "groups")),
     getDocs(collection(state.db, "users")),
@@ -360,7 +369,29 @@ async function loadAdminData() {
   if (!state.groups.some((group) => group.id === state.selectedGroupId)) {
     state.selectedGroupId = state.groups[0]?.id || null;
   }
+  if (state.page === "users") await loadUserGroupNames();
   if (state.selectedGroupId) await loadGroupData();
+}
+
+async function loadUserGroupNames() {
+  state.userGroupNamesError = "";
+  const groupNamesById = new Map(state.groups.map((group) => [group.id, group.name]));
+  try {
+    const userAssignments = await Promise.all(state.users
+      .filter((user) => user.role !== "admin")
+      .map(async (user) => {
+        const snapshot = await getDocs(collection(state.db, "users", user.id, "assignments"));
+        const groupNames = snapshot.docs
+          .map((assignment) => groupNamesById.get(assignment.id) || assignment.get("groupName") || "")
+          .filter(Boolean)
+          .sort((a, b) => a.localeCompare(b));
+        return [user.id, groupNames];
+      }));
+    state.userGroupNames = new Map(userAssignments);
+  } catch (error) {
+    state.userGroupNamesError = error.message || "Dodijeljene grupe se ne mogu učitati.";
+    throw error;
+  }
 }
 
 async function loadGroupData() {
@@ -691,7 +722,8 @@ root.addEventListener("click", async (event) => {
       break;
     case "go-users":
       state.page = "users";
-      render();
+      if (state.userGroupNames) render();
+      else await withBusy(loadUserGroupNames);
       break;
     case "select-group":
       state.selectedGroupId = id;
