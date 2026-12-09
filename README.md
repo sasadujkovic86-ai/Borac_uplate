@@ -7,8 +7,9 @@ Android aplikacija za mjesečnu evidenciju uplata uz korisničke naloge, grupe i
 - Administrator kreira grupe i pri kreiranju dodjeljuje najmanje jednog trenera.
 - Administrator može promijeniti naziv grupe, upravljati trenerima i obrisati grupu, uključujući njenu djecu i evidencije uplata.
 - Treneri mogu evidentirati uplate i dodavati djecu, ali ne mogu brisati postojeću djecu.
-- Treneri mogu mijenjati ime i mjesečnu cijenu djeteta, ali ne mogu brisati djecu.
-- Samo administrator može brisati djecu.
+- Administrator može brisati pojedinačne mjesečne uplate, djecu sa svim njihovim uplatama, grupe sa sadržajem, korisničke Firestore profile i gotovinske zapise.
+- Brisanje korisničkog profila ne briše Firebase Authentication nalog. Gotovinski dnevnik i stanja blagajne ostaju sačuvani radi revizije; predaja na čekanju se prvo odbija da bi se oslobodila rezervisana gotovina.
+- Treneri mogu mijenjati ime i mjesečnu cijenu djeteta, ali ne mogu brisati djecu ili uplate.
 - Blagajna ima pristup svim grupama samo za pregled i može se prijaviti u Android aplikaciju i web portal.
 - Trener vidi gotovinu evidentiranu kod sebe i može zatražiti predaju cjelokupnog raspoloživog iznosa blagajni.
 - Blagajna potvrđuje predaju prema stvarno primljenom iznosu; primljeni novac odmah se knjiži, a manjak ili višak se bilježi uz napomenu.

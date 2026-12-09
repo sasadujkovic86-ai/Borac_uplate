@@ -9,6 +9,8 @@ import {
 import {
   arrayRemove,
   collection,
+  collectionGroup as firestoreCollectionGroup,
+  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -74,6 +76,43 @@ beforeEach(async () => {
   });
 });
 
+test("admin can delete a child and all monthly payments", async () => {
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    await Promise.all([
+      setDoc(doc(db, "groups/g1/people/p1/payments/2026-11"), { amount: 10 }),
+      setDoc(doc(db, "groups/g1/monthlyPayments/2026-12/payments/p1"), {
+        personId: "p1", amount: 20,
+      }),
+    ]);
+  });
+
+  const db = testEnv.authenticatedContext("admin").firestore();
+  const monthlyPayments = await getDocs(query(
+    firestoreCollectionGroup(db, "payments"),
+    where("personId", "==", "p1"),
+  ));
+  assert.equal(monthlyPayments.size, 1);
+  const legacyPayments = await getDocs(collection(db, "groups/g1/people/p1/payments"));
+  const batch = writeBatch(db);
+  batch.delete(doc(db, "groups/g1/people/p1"));
+  legacyPayments.docs.forEach((payment) => batch.delete(payment.ref));
+  monthlyPayments.docs.forEach((payment) => batch.delete(payment.ref));
+  await assertSucceeds(batch.commit());
+
+  assert.equal((await getDoc(doc(db, "groups/g1/people/p1"))).exists(), false);
+  assert.equal((await getDoc(doc(db, "groups/g1/monthlyPayments/2026-12/payments/p1"))).exists(), false);
+});
+
+test("admin can delete a user profile and assignments but not an admin profile", async () => {
+  const db = testEnv.authenticatedContext("admin").firestore();
+  const batch = writeBatch(db);
+  batch.delete(doc(db, "users/coach/assignments/g1"));
+  batch.delete(doc(db, "users/coach"));
+  await assertSucceeds(batch.commit());
+  await assertFails(deleteDoc(doc(db, "users/admin")));
+});
+
 test("authorized payment atomically updates the account and append-only ledger", async () => {
   const db = testEnv.authenticatedContext("coach").firestore();
   await assertSucceeds(recordCashPayment(db, {
@@ -90,6 +129,11 @@ test("authorized payment atomically updates the account and append-only ledger",
   assert.equal(payment.get("cashTrackedCents"), 2500);
   assert.equal(payment.get("amount"), 25);
   assert.equal(ledger.size, 2);
+
+  const adminDb = testEnv.authenticatedContext("admin").firestore();
+  await assertSucceeds(deleteDoc(doc(adminDb, "groups/g1/monthlyPayments/2026-12/payments/p1")));
+  assert.equal((await getDoc(doc(adminDb, "cashAccounts/coach"))).get("availableCents"), 2500);
+  assert.equal((await getDocs(query(collection(adminDb, "cashLedger"), where("uid", "==", "coach")))).size, 2);
 });
 
 test("editing a legacy payment records only the difference in the cash ledger", async () => {
@@ -214,6 +258,11 @@ test("handover confirmation transfers the counted amount and records a discrepan
   }));
   const resolvedSurplus = await getDoc(doc(adminDb, `cashDiscrepancies/${surplusHandoverId}`));
   assert.equal(resolvedSurplus.get("status"), "resolved");
+
+  const deletion = writeBatch(adminDb);
+  deletion.delete(doc(adminDb, `cashDiscrepancies/${surplusHandoverId}`));
+  deletion.delete(doc(adminDb, `cashHandovers/${surplusHandoverId}`));
+  await assertSucceeds(deletion.commit());
 });
 
 test("rejection releases the reserved amount without transferring it", async () => {
@@ -231,6 +280,28 @@ test("rejection releases the reserved amount without transferring it", async () 
   assert.equal(account.get("availableCents"), 2000);
   assert.equal(account.get("pendingCents"), 0);
   assert.equal(handover.get("status"), "rejected");
+});
+
+test("admin must reject a pending handover before deleting it and ledger remains", async () => {
+  const coachDb = testEnv.authenticatedContext("coach").firestore();
+  await recordCashPayment(coachDb, {
+    uid: "coach", groupId: "g1", personId: "p1", month: "2026-12", amount: 20, note: "",
+  });
+  const handoverId = await requestCashHandover(coachDb, { uid: "coach" });
+  const adminDb = testEnv.authenticatedContext("admin").firestore();
+  await assertFails(deleteDoc(doc(adminDb, `cashHandovers/${handoverId}`)));
+  await assertSucceeds(rejectCashHandover(adminDb, {
+    uid: "admin", handoverId, note: "Predaja uklonjena od administratora.",
+  }));
+  await assertSucceeds(deleteDoc(doc(adminDb, `cashHandovers/${handoverId}`)));
+  const events = await getDocs(query(
+    collection(adminDb, "cashLedger"),
+    where("handoverId", "==", handoverId),
+    where("type", "==", "handover_rejected"),
+  ));
+  assert.equal(events.size, 1);
+  await assertFails(deleteDoc(events.docs[0].ref));
+  await assertFails(deleteDoc(doc(adminDb, "cashAccounts/coach")));
 });
 
 test("admin can set one opening balance and cannot let a user promote themself", async () => {

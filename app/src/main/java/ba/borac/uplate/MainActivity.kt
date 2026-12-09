@@ -671,12 +671,18 @@ private object Data {
         people.documents.forEach { person ->
             val legacyPayments = person.reference.collection("payments").get().await()
             refs.addAll(legacyPayments.documents.map { it.reference })
-            val payments = db.collectionGroup("payments")
-                .whereEqualTo("personId", person.id)
-                .get().await()
-            refs.addAll(payments.documents
-                .filter { it.reference.path.startsWith("groups/$groupId/monthlyPayments/") }
-                .map { it.reference })
+        }
+        val monthlyPayments = db.collectionGroup("payments")
+            .whereEqualTo("groupId", groupId)
+            .get().await()
+        refs.addAll(monthlyPayments.documents
+            .filter { it.reference.path.startsWith("groups/$groupId/monthlyPayments/") }
+            .map { it.reference })
+        val months = groupRef.collection("monthlyPayments").get().await()
+        months.documents.forEach { month ->
+            refs.add(month.reference)
+            val payments = month.reference.collection("payments").get().await()
+            refs.addAll(payments.documents.map { it.reference })
         }
         users.forEach { user ->
             val assignment = db.collection("users").document(user.id).collection("assignments").document(groupId)

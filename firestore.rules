@@ -575,7 +575,9 @@ service cloud.firestore {
         && request.resource.data.role in ["member", "cashier"]
         && request.resource.data.roleUpdatedBy == request.auth.uid
         && request.resource.data.roleUpdatedAt == request.time;
-      allow delete: if false;
+      allow delete: if admin()
+        && request.auth.uid != userId
+        && resource.data.role != "admin";
 
       match /assignments/{groupId} {
         allow read: if admin() || (signedIn() && request.auth.uid == userId);
@@ -723,7 +725,9 @@ service cloud.firestore {
           "rejectedAt", "decisionEventId"
         ])
         && (validHandoverConfirm(handoverId) || validHandoverReject(handoverId));
-      allow delete: if false;
+      allow delete: if admin()
+        && resource.data.status != "pending"
+        && (!exists(discrepancyPath(handoverId)) || !existsAfter(discrepancyPath(handoverId)));
     }
 
     match /cashDiscrepancies/{handoverId} {
@@ -752,7 +756,11 @@ service cloud.firestore {
         && request.resource.data.createdAt == request.time;
       allow update: if validDiscrepancySettlement(handoverId)
         || validDiscrepancyResolution();
-      allow delete: if false;
+      allow delete: if admin();
+    }
+
+    match /{path=**}/payments/{paymentId} {
+      allow read: if admin();
     }
 
     match /groups/{groupId} {
