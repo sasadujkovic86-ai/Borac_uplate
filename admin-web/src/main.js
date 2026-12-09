@@ -21,7 +21,14 @@ import {
   where,
   writeBatch,
 } from "firebase/firestore";
-import { getFunctions, httpsCallable } from "firebase/functions";
+import {
+  accountAmount,
+  confirmCashHandover as confirmHandoverTransaction,
+  recordCashPayment,
+  rejectCashHandover as rejectHandoverTransaction,
+  resolveCashDiscrepancy as resolveDiscrepancyTransaction,
+  setCashOpeningBalance as setOpeningBalanceTransaction,
+} from "./cash-ledger.js";
 import "./style.css";
 
 const root = document.querySelector("#app");
@@ -30,7 +37,6 @@ const state = {
   config: readConfig(),
   auth: null,
   db: null,
-  functions: null,
   started: false,
   user: null,
   profile: null,
@@ -38,6 +44,9 @@ const state = {
   userGroupNames: null,
   userGroupNamesError: "",
   groups: [],
+  cashAccounts: [],
+  cashHandovers: [],
+  cashDiscrepancies: [],
   selectedGroupId: null,
   page: "groups",
   month: new Date().toISOString().slice(0, 7),
@@ -114,8 +123,8 @@ function renderLogin(error = "") {
       <section class="auth-card">
         <div class="brand-mark">B</div>
         <p class="eyebrow">BORAC · ADMINISTRACIJA</p>
-        <h1>Prijava administratora</h1>
-        <p class="muted">Prijavi se nalogom koji ima ulogu administratora u Firestore-u.</p>
+        <h1>Prijava</h1>
+        <p class="muted">Prijavi se administratorskim ili blagajničkim nalogom.</p>
         <form id="login-form" class="stack">
           <label for="email">E-mail</label>
           <input id="email" name="email" type="email" autocomplete="username" required />
@@ -151,6 +160,8 @@ function render() {
 
 function renderDashboard() {
   const group = currentGroup();
+  const isAdmin = state.profile.role === "admin";
+  const isCashier = state.profile.role === "cashier";
   const selectedIds = new Set(group?.coachIds || []);
   const coachNames = state.users
     .filter((user) => selectedIds.has(user.id))
@@ -164,9 +175,10 @@ function renderDashboard() {
         <a class="brand" href="#" data-action="go-groups"><span class="brand-mark small">B</span><span>Borac<span class="brand-sub">Uplate</span></span></a>
         <nav class="main-nav">
           <button class="${state.page === "groups" ? "active" : ""}" data-action="go-groups"><span>▦</span> Grupe</button>
-          <button class="${state.page === "users" ? "active" : ""}" data-action="go-users"><span>♙</span> Korisnici</button>
+          ${isAdmin ? `<button class="${state.page === "users" ? "active" : ""}" data-action="go-users"><span>♙</span> Korisnici</button>` : ""}
+          ${(isAdmin || isCashier) ? `<button class="${state.page === "cash" ? "active" : ""}" data-action="go-cash"><span>₥</span> Blagajna</button>` : ""}
         </nav>
-        <div class="sidebar-heading"><span>GRUPE</span><button class="icon-button" title="Nova grupa" data-action="new-group">+</button></div>
+        <div class="sidebar-heading"><span>GRUPE</span>${isAdmin ? `<button class="icon-button" title="Nova grupa" data-action="new-group">+</button>` : ""}</div>
         <div class="group-nav">
           ${state.groups.map((item) => `
             <button class="group-link ${item.id === state.selectedGroupId && state.page === "groups" ? "selected" : ""}" data-action="select-group" data-id="${escapeHtml(item.id)}">
@@ -175,14 +187,14 @@ function renderDashboard() {
         </div>
         <div class="sidebar-footer">
           <div class="avatar">${escapeHtml((state.profile.name || "A").slice(0, 1).toUpperCase())}</div>
-          <div class="user-summary"><strong>${escapeHtml(state.profile.name || "Administrator")}</strong><span>Administrator</span></div>
+          <div class="user-summary"><strong>${escapeHtml(state.profile.name || "Korisnik")}</strong><span>${isAdmin ? "Administrator" : isCashier ? "Blagajna" : "Korisnik"}</span></div>
           <button class="icon-button" title="Odjava" data-action="logout">↗</button>
         </div>
       </aside>
 
       <main class="main-area">
         <header class="topbar">
-          <div><p class="eyebrow">EVIDENCIJA UPLATA</p><h1>${state.page === "users" ? "Korisnici i prava" : escapeHtml(group?.name || "Izaberite grupu")}</h1></div>
+          <div><p class="eyebrow">EVIDENCIJA UPLATA</p><h1>${state.page === "users" ? "Korisnici i prava" : state.page === "cash" ? "Blagajna" : escapeHtml(group?.name || "Izaberite grupu")}</h1></div>
           <div class="topbar-actions">
             ${state.page === "groups" && group ? `<label class="month-picker"><span>MJESEC</span><input type="month" id="month-picker" value="${escapeHtml(state.month)}" /></label>` : ""}
             <span class="email-chip">${escapeHtml(state.user.email || "")}</span>
@@ -190,7 +202,7 @@ function renderDashboard() {
         </header>
         ${state.notice ? `<div class="notice">${escapeHtml(state.notice)}<button class="icon-button" data-action="clear-notice">×</button></div>` : ""}
         ${state.busy ? `<div class="busy-line"></div>` : ""}
-        ${state.page === "users" ? renderUsersPage() : renderGroupPage(group, coachNames, paidCount, collected)}
+        ${state.page === "users" ? renderUsersPage() : state.page === "cash" ? renderCashPage() : renderGroupPage(group, coachNames, paidCount, collected)}
       </main>
       ${renderModal()}
     </div>`;
@@ -198,31 +210,35 @@ function renderDashboard() {
 
 function renderGroupPage(group, coachNames, paidCount, collected) {
   if (!group) {
-    return `<section class="welcome-card"><div class="welcome-icon">▦</div><h2>Počnite od grupe</h2><p>Izaberite grupu u meniju ili napravite novu i dodijelite joj trenere.</p><button class="primary" data-action="new-group">Kreiraj grupu</button></section>`;
+    const isAdmin = state.profile.role === "admin";
+    return `<section class="welcome-card"><div class="welcome-icon">▦</div><h2>${isAdmin ? "Počnite od grupe" : "Izaberite grupu"}</h2><p>${isAdmin ? "Izaberite grupu u meniju ili napravite novu i dodijelite joj trenere." : "Izaberite grupu za pregled uplata."}</p>${isAdmin ? `<button class="primary" data-action="new-group">Kreiraj grupu</button>` : ""}</section>`;
   }
 
-  const unpaid = state.people.length - paidCount;
+  const isAdmin = state.profile.role === "admin";
+  const unpaid = state.people.filter((person) =>
+    Number(person.monthlyAmount) > 0 && !state.payments.has(person.id)
+  ).length;
   return `
     <section class="content">
       <div class="group-toolbar">
-        <div><p class="muted small-text">Treneri</p><div class="coach-chips">${coachNames.map((name) => `<span class="chip">${escapeHtml(name)}</span>`).join("") || `<span class="chip warning">Nisu dodijeljeni</span>`}</div></div>
-        <div class="toolbar-buttons">
+        ${isAdmin ? `<div><p class="muted small-text">Treneri</p><div class="coach-chips">${coachNames.map((name) => `<span class="chip">${escapeHtml(name)}</span>`).join("") || `<span class="chip warning">Nisu dodijeljeni</span>`}</div></div>` : `<p class="muted small-text">Pregled mjesečnih uplata</p>`}
+        ${isAdmin ? `<div class="toolbar-buttons">
           <button class="secondary" data-action="edit-group" data-id="${escapeHtml(group.id)}">Uredi grupu</button>
           <button class="danger-outline" data-action="delete-group" data-id="${escapeHtml(group.id)}">Obriši</button>
-        </div>
+        </div>` : ""}
       </div>
       <div class="stats-grid">
         <article class="stat-card"><span>Djeca u grupi</span><strong>${state.people.length}</strong><small>Aktivnih članova</small></article>
         <article class="stat-card"><span>Evidentirane uplate</span><strong>${paidCount}</strong><small>Za ${escapeHtml(state.month)}</small></article>
-        <article class="stat-card"><span>Bez evidentirane uplate</span><strong>${unpaid}</strong><small>Za izabrani mjesec</small></article>
+        <article class="stat-card"><span>Bez evidentirane uplate</span><strong>${unpaid}</strong><small>Samo osobe koje plaćaju članarinu</small></article>
         <article class="stat-card"><span>Ukupno naplaćeno</span><strong>${money(collected)}</strong><small>Za izabrani mjesec</small></article>
       </div>
       <section class="panel">
         <div class="panel-heading">
           <div><h2>Djeca i mjesečne uplate</h2><p class="muted">Pregled za ${escapeHtml(state.month)}. Uređivanje cijene ne mijenja ranije evidentirane uplate.</p></div>
           <div class="toolbar-buttons">
-            <button class="secondary" data-action="export-csv">Izvezi CSV</button>
-            <button class="primary" data-action="new-person">Dodaj dijete</button>
+            ${isAdmin ? `<button class="secondary" data-action="export-csv">Izvezi CSV</button>
+            <button class="primary" data-action="new-person">Dodaj dijete</button>` : ""}
           </div>
         </div>
         <div class="table-wrap">
@@ -231,8 +247,13 @@ function renderGroupPage(group, coachNames, paidCount, collected) {
             <tbody>
               ${state.people.map((person) => {
                 const payment = state.payments.get(person.id);
-                const status = !payment ? "Nije evidentirano" : Number(payment.amount) < Number(person.monthlyAmount) ? "Djelimično" : "Uplaćeno";
-                const statusClass = !payment ? "unpaid" : Number(payment.amount) < Number(person.monthlyAmount) ? "partial" : "paid";
+                const isExempt = Number(person.monthlyAmount) <= 0;
+                const status = isExempt && !payment
+                  ? "Bez naplate"
+                  : !payment ? "Nije evidentirano" : Number(payment.amount) < Number(person.monthlyAmount) ? "Djelimično" : "Uplaćeno";
+                const statusClass = isExempt && !payment
+                  ? "exempt"
+                  : !payment ? "unpaid" : Number(payment.amount) < Number(person.monthlyAmount) ? "partial" : "paid";
                 return `<tr>
                   <td><strong>${escapeHtml(person.name)}</strong></td>
                   <td>${money(person.monthlyAmount)}</td>
@@ -240,9 +261,9 @@ function renderGroupPage(group, coachNames, paidCount, collected) {
                   <td>${payment ? money(payment.amount) : "—"}</td>
                   <td>${payment ? prettyDate(payment.paidAt) : "—"}</td>
                   <td class="row-actions">
-                    <button class="text-button" data-action="edit-person" data-id="${escapeHtml(person.id)}">Uredi</button>
-                    <button class="text-button" data-action="edit-payment" data-id="${escapeHtml(person.id)}">${payment ? "Izmijeni uplatu" : "Evidentiraj"}</button>
-                    <button class="text-button danger-text" data-action="delete-person" data-id="${escapeHtml(person.id)}">Obriši</button>
+                    ${isAdmin ? `<button class="text-button" data-action="edit-person" data-id="${escapeHtml(person.id)}">Uredi</button>
+                    ${!isExempt || payment ? `<button class="text-button" data-action="edit-payment" data-id="${escapeHtml(person.id)}">${payment ? "Izmijeni uplatu" : "Evidentiraj"}</button>` : ""}
+                    <button class="text-button danger-text" data-action="delete-person" data-id="${escapeHtml(person.id)}">Obriši</button>` : ""}
                   </td>
                 </tr>`;
               }).join("") || `<tr><td class="empty-cell" colspan="6">Nema djece u ovoj grupi. Dodajte prvog člana.</td></tr>`}
@@ -258,8 +279,8 @@ function renderUsersPage() {
     <section class="content">
       <div class="panel">
         <div class="panel-heading">
-          <div><h2>Korisnički nalozi</h2><p class="muted">Dodijelite korisnicima grupe i odredite da li su treneri, imaju samo pregled ili mogu praviti izvještaje.</p></div>
-          <button class="primary" data-action="new-user">Kreiraj korisnika</button>
+          <div><h2>Korisnički nalozi</h2><p class="muted">Prvo napravite nalog u Firebase Authentication, pa ovdje unesite njegov UID i dodijelite grupe.</p></div>
+          <button class="primary" data-action="new-user">Dodaj Auth nalog</button>
         </div>
         <div class="user-list">
           ${state.users.filter((user) => user.role !== "admin").map((user) => {
@@ -278,6 +299,70 @@ function renderUsersPage() {
     </section>`;
 }
 
+function renderCashPage() {
+    const ownAccount = state.cashAccounts.find((account) => account.id === state.user.uid);
+    const isAdmin = state.profile.role === "admin";
+    const totalHeld = state.cashAccounts.reduce((sum, account) => sum + accountAmount(account, "availableCents"), 0);
+    return `
+      <section class="content">
+        <div class="stats-grid">
+          <article class="stat-card"><span>${isAdmin ? "Gotovina evidentirana kod korisnika" : "Gotovina u blagajni"}</span><strong>${money(isAdmin ? totalHeld : accountAmount(ownAccount, "availableCents"))}</strong><small>Potvrđeni iznos</small></article>
+          <article class="stat-card"><span>Predaje na potvrdi</span><strong>${state.cashHandovers.length}</strong><small>Čekaju blagajnu</small></article>
+          <article class="stat-card"><span>Otvorene razlike</span><strong>${state.cashDiscrepancies.length}</strong><small>Manjak ili višak za razjašnjenje</small></article>
+        </div>
+        ${isAdmin ? `<section class="panel">
+          <div class="panel-heading"><div><h2>Početno stanje trenera</h2><p class="muted">Prije početka korištenja unesite gotovinu koju svaki trener već fizički drži.</p></div></div>
+          <div class="cash-list">
+            ${state.users.filter((user) => user.role !== "admin" && user.role !== "cashier" &&
+              state.groups.some((group) => group.coachIds.includes(user.id))).map((user) => {
+              const account = state.cashAccounts.find((item) => item.id === user.id);
+              return `<article class="cash-row">
+                <div class="cash-row-main">
+                  <strong>${escapeHtml(user.name)}</strong>
+                  <span>${account?.openingBalanceSet ? `Početno stanje: ${money(accountAmount(account, "openingBalanceCents"))}` : "Početno stanje nije postavljeno"}</span>
+                </div>
+                ${account?.openingBalanceSet
+                  ? `<span class="status paid">Postavljeno</span>`
+                  : `<button class="secondary" data-action="set-opening-balance" data-id="${escapeHtml(user.id)}">Unesi početno stanje</button>`}
+              </article>`;
+            }).join("") || `<p class="empty-cell">Nema trenera za početno stanje.</p>`}
+          </div>
+        </section>` : ""}
+        <section class="panel">
+          <div class="panel-heading"><div><h2>Predaje gotovine</h2><p class="muted">Blagajna potvrđuje iznos koji je stvarno prebrojan.</p></div></div>
+          <div class="cash-list">
+            ${state.cashHandovers.map((handover) => `
+              <article class="cash-row">
+                <div class="cash-row-main">
+                  <strong>${escapeHtml(handover.trainerName || "Trener")}</strong>
+                  <span>Predano: ${money(handover.expectedAmount)} · ${prettyDate(handover.createdAt)}</span>
+                </div>
+                ${isAdmin || state.profile.role === "cashier" ? `<div class="toolbar-buttons">
+                  <button class="primary" data-action="confirm-handover" data-id="${escapeHtml(handover.id)}">Prebroji i potvrdi</button>
+                  <button class="secondary" data-action="reject-handover" data-id="${escapeHtml(handover.id)}">Odbij</button>
+                </div>` : ""}
+              </article>
+            `).join("") || `<p class="empty-cell">Nema predaja koje čekaju potvrdu.</p>`}
+          </div>
+        </section>
+        <section class="panel">
+          <div class="panel-heading"><div><h2>Razlike za razjašnjenje</h2><p class="muted">Pozitivan iznos označava manjak, negativan višak.</p></div></div>
+          <div class="cash-list">
+            ${state.cashDiscrepancies.map((item) => `
+              <article class="cash-row">
+                <div class="cash-row-main">
+                  <strong>${escapeHtml(item.trainerName || "Trener")} · ${item.direction === "shortage" ? "Manjak" : "Višak"} ${money(Math.abs(Number(item.differenceAmount || 0)))}</strong>
+                  <span>Očekivano ${money(item.expectedAmount)} · primljeno ${money(item.receivedAmount)}</span>
+                  <span>Napomena: ${escapeHtml(item.note || "—")}</span>
+                </div>
+                ${isAdmin ? `<button class="secondary" data-action="resolve-discrepancy" data-id="${escapeHtml(item.id)}">Označi razriješeno</button>` : ""}
+              </article>
+            `).join("") || `<p class="empty-cell">Nema otvorenih razlika.</p>`}
+          </div>
+        </section>
+      </section>`;
+}
+
 function renderModal() {
   if (!state.modal) return "";
   const modal = state.modal;
@@ -288,7 +373,7 @@ function renderModal() {
       <form data-form="group" class="stack">
         <label for="group-name">Naziv grupe</label><input id="group-name" name="name" required value="${escapeHtml(group?.name || "")}" />
         <fieldset><legend>Treneri <span class="required">· najmanje jedan</span></legend>
-          <div class="check-list">${state.users.filter((user) => user.role !== "admin").map((user) => `
+          <div class="check-list">${state.users.filter((user) => user.role !== "admin" && user.role !== "cashier").map((user) => `
             <label class="check-row"><input type="checkbox" name="coachIds" value="${escapeHtml(user.id)}" ${group?.coachIds.includes(user.id) ? "checked" : ""} /><span><strong>${escapeHtml(user.name)}</strong><small>${escapeHtml(user.email)}</small></span></label>
           `).join("") || `<p class="muted">Prvo napravite korisnički nalog za trenera.</p>`}</div>
         </fieldset>
@@ -302,6 +387,7 @@ function renderModal() {
       <div class="modal-heading"><div><p class="eyebrow">${person ? "UREĐIVANJE ČLANA" : "NOVI ČLAN"}</p><h2>${person ? "Uredi dijete" : "Dodaj dijete"}</h2></div><button class="icon-button" data-action="close-modal">×</button></div>
       <form data-form="person" class="stack"><label>Ime i prezime</label><input name="name" required value="${escapeHtml(person?.name || "")}" />
       <label>Mjesečna cijena (KM)</label><input name="amount" type="number" min="0" step="0.01" required value="${person ? Number(person.monthlyAmount) : ""}" />
+      <small class="muted">Unesite 0 ako se ovoj osobi ne naplaćuje članarina.</small>
       <div class="modal-actions"><button class="secondary" type="button" data-action="close-modal">Odustani</button><button class="primary" type="submit">Sačuvaj</button></div></form>
     </section></div>`;
   }
@@ -317,11 +403,12 @@ function renderModal() {
   }
   if (modal.type === "user") {
     return `<div class="overlay"><section class="modal-card" role="dialog" aria-modal="true">
-      <div class="modal-heading"><div><p class="eyebrow">NOVI NALOG</p><h2>Kreiraj korisnika</h2></div><button class="icon-button" data-action="close-modal">×</button></div>
-      <form data-form="user" class="stack"><label>Ime i prezime</label><input name="name" required />
+      <div class="modal-heading"><div><p class="eyebrow">POSTOJEĆI AUTH NALOG</p><h2>Dodaj korisnika</h2></div><button class="icon-button" data-action="close-modal">×</button></div>
+      <p class="muted">Kreirajte korisnika u Firebase konzoli pod Authentication → Users, zatim kopirajte njegov UID. Lozinku ne unosite ovdje.</p>
+      <form data-form="user" class="stack"><label>Firebase Auth UID</label><input name="uid" required maxlength="128" />
+      <label>Ime i prezime</label><input name="name" required />
       <label>E-mail</label><input name="email" type="email" required />
-      <label>Početna lozinka (najmanje 6 znakova)</label><input name="password" type="password" minlength="6" required />
-      <div class="modal-actions"><button class="secondary" type="button" data-action="close-modal">Odustani</button><button class="primary" type="submit">Kreiraj</button></div></form>
+      <div class="modal-actions"><button class="secondary" type="button" data-action="close-modal">Odustani</button><button class="primary" type="submit">Dodaj profil</button></div></form>
     </section></div>`;
   }
   if (modal.type === "access") {
@@ -330,6 +417,12 @@ function renderModal() {
       <div class="modal-heading"><div><p class="eyebrow">PRAVA PRISTUPA</p><h2>${escapeHtml(user?.name || "")}</h2><p class="muted">${escapeHtml(user?.email || "")}</p></div><button class="icon-button" data-action="close-modal">×</button></div>
       ${modal.loading ? `<div class="loading"><span class="spinner"></span></div>` : `
         <form data-form="access" class="stack">
+          <label for="user-role">Uloga</label>
+          <select id="user-role" name="role">
+            <option value="member" ${user?.role !== "cashier" ? "selected" : ""}>Korisnik</option>
+            <option value="cashier" ${user?.role === "cashier" ? "selected" : ""}>Blagajna</option>
+          </select>
+          <small class="muted">Blagajna mora imati sve grupe dodijeljene samo za pregled.</small>
           <div class="access-list">${state.groups.map((group) => {
             const assignment = modal.assignments.get(group.id);
             return `<div class="access-row"><div><strong>${escapeHtml(group.name)}</strong><small>${group.coachIds.length} trenera</small></div>
@@ -343,6 +436,47 @@ function renderModal() {
           }).join("") || `<p class="muted">Kreirajte grupu prije dodjele prava.</p>`}</div>
           <div class="modal-actions"><button class="secondary" type="button" data-action="close-modal">Odustani</button><button class="primary" type="submit">Sačuvaj prava</button></div>
         </form>`}
+    </section></div>`;
+  }
+  if (modal.type === "confirm-handover") {
+    const handover = state.cashHandovers.find((item) => item.id === modal.id);
+    return `<div class="overlay"><section class="modal-card" role="dialog" aria-modal="true">
+      <div class="modal-heading"><div><p class="eyebrow">POTVRDA PREDAJE</p><h2>${escapeHtml(handover?.trainerName || "Trener")}</h2><p class="muted">Očekivano: ${money(handover?.expectedAmount)}</p></div><button class="icon-button" data-action="close-modal">×</button></div>
+      <form data-form="confirm-handover" class="stack">
+        <label>Stvarno primljeno (KM)</label><input name="receivedAmount" type="number" min="0" max="100000000" step="0.01" required value="${Number(handover?.expectedAmount || 0)}" />
+        <label>Napomena (obavezna ako iznos odstupa)</label><textarea name="note" rows="3" maxlength="1000"></textarea>
+        <div class="modal-actions"><button class="secondary" type="button" data-action="close-modal">Odustani</button><button class="primary" type="submit">Potvrdi prijem</button></div>
+      </form>
+    </section></div>`;
+  }
+  if (modal.type === "reject-handover") {
+    const handover = state.cashHandovers.find((item) => item.id === modal.id);
+    return `<div class="overlay"><section class="modal-card" role="dialog" aria-modal="true">
+      <div class="modal-heading"><div><p class="eyebrow">ODBIJANJE PREDAJE</p><h2>${escapeHtml(handover?.trainerName || "Trener")}</h2><p class="muted">Očekivano: ${money(handover?.expectedAmount)}</p></div><button class="icon-button" data-action="close-modal">×</button></div>
+      <form data-form="reject-handover" class="stack">
+        <label>Razlog odbijanja</label><textarea name="note" rows="3" maxlength="1000" required></textarea>
+        <div class="modal-actions"><button class="secondary" type="button" data-action="close-modal">Odustani</button><button class="primary" type="submit">Odbij predaju</button></div>
+      </form>
+    </section></div>`;
+  }
+  if (modal.type === "resolve-discrepancy") {
+    return `<div class="overlay"><section class="modal-card" role="dialog" aria-modal="true">
+      <div class="modal-heading"><div><p class="eyebrow">RAZLIKA GOTOVINE</p><h2>Razriješi razliku</h2></div><button class="icon-button" data-action="close-modal">×</button></div>
+      <form data-form="resolve-discrepancy" class="stack">
+        <label>Napomena o razrješenju</label><textarea name="resolutionNote" rows="3" maxlength="1000" required></textarea>
+        <div class="modal-actions"><button class="secondary" type="button" data-action="close-modal">Odustani</button><button class="primary" type="submit">Označi razriješeno</button></div>
+      </form>
+    </section></div>`;
+  }
+  if (modal.type === "opening-balance") {
+    const user = state.users.find((item) => item.id === modal.id);
+    return `<div class="overlay"><section class="modal-card" role="dialog" aria-modal="true">
+      <div class="modal-heading"><div><p class="eyebrow">POČETNO STANJE</p><h2>${escapeHtml(user?.name || "Trener")}</h2><p class="muted">Unesite gotovinu koju trener trenutno drži prije početka novog sistema.</p></div><button class="icon-button" data-action="close-modal">×</button></div>
+      <form data-form="opening-balance" class="stack">
+        <label>Početni iznos (KM)</label><input name="amount" type="number" min="0" max="100000000" step="0.01" required value="0" />
+        <label>Napomena / datum popisa</label><textarea name="note" rows="3" maxlength="1000" required></textarea>
+        <div class="modal-actions"><button class="secondary" type="button" data-action="close-modal">Odustani</button><button class="primary" type="submit">Sačuvaj početno stanje</button></div>
+      </form>
     </section></div>`;
   }
   return "";
@@ -371,6 +505,52 @@ async function loadAdminData() {
   }
   if (state.page === "users") await loadUserGroupNames();
   if (state.selectedGroupId) await loadGroupData();
+  if (state.page === "cash") await loadCashData();
+}
+
+async function loadCashierData() {
+  const assignments = await getDocs(collection(state.db, "users", state.user.uid, "assignments"));
+  const groupSnapshots = await Promise.all(assignments.docs.map((assignment) =>
+    getDoc(doc(state.db, "groups", assignment.id))
+  ));
+  state.groups = groupSnapshots
+    .filter((snapshot) => snapshot.exists())
+    .map((snapshot) => ({
+      id: snapshot.id,
+      name: snapshot.get("name") || "",
+      coachIds: Array.isArray(snapshot.get("coachIds")) ? snapshot.get("coachIds") : [],
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  state.users = [];
+  if (!state.groups.some((group) => group.id === state.selectedGroupId)) {
+    state.selectedGroupId = state.groups[0]?.id || null;
+  }
+  const tasks = [loadCashData()];
+  if (state.selectedGroupId) tasks.push(loadGroupData());
+  await Promise.all(tasks);
+}
+
+async function loadCashData() {
+  const [accounts, handovers, discrepancies] = await Promise.all([
+    getDocs(collection(state.db, "cashAccounts")),
+    getDocs(query(collection(state.db, "cashHandovers"), where("status", "==", "pending"))),
+    getDocs(query(collection(state.db, "cashDiscrepancies"), where("status", "==", "open"))),
+  ]);
+  state.cashAccounts = accounts.docs.map((snapshot) => ({ id: snapshot.id, ...snapshot.data() }));
+  state.cashHandovers = handovers.docs.map((snapshot) => {
+    const data = snapshot.data();
+    return { id: snapshot.id, ...data, expectedAmount: Number(data.expectedCents || 0) / 100 };
+  });
+  state.cashDiscrepancies = discrepancies.docs.map((snapshot) => {
+    const data = snapshot.data();
+    return {
+      id: snapshot.id,
+      ...data,
+      expectedAmount: Number(data.expectedCents || 0) / 100,
+      receivedAmount: Number(data.receivedCents || 0) / 100,
+      differenceAmount: Number(data.differenceCents || 0) / 100,
+    };
+  });
 }
 
 async function loadUserGroupNames() {
@@ -416,7 +596,6 @@ function startFirebase(config) {
     const app = initializeApp(config);
     state.auth = getAuth(app);
     state.db = getFirestore(app);
-    state.functions = getFunctions(app, "europe-west1");
     state.started = true;
     render();
     onAuthStateChanged(state.auth, async (user) => {
@@ -433,15 +612,18 @@ function startFirebase(config) {
       render();
       try {
         const profileSnapshot = await getDoc(doc(state.db, "users", user.uid));
-        if (!profileSnapshot.exists() || profileSnapshot.get("role") !== "admin") {
+        const role = profileSnapshot.get("role");
+        if (!profileSnapshot.exists() || !["admin", "cashier"].includes(role)) {
           await signOut(state.auth);
-          state.notice = "Ovaj nalog nema administratorska prava.";
+          state.notice = "Ovaj nalog nema administratorska ili blagajnički pristup.";
           return;
         }
         state.profile = {
           name: profileSnapshot.get("name") || user.displayName || user.email || "Administrator",
+          role,
         };
-        await loadAdminData();
+        if (role === "admin") await loadAdminData();
+        else await loadCashierData();
       } catch (error) {
         state.notice = error.message || "Administratorski podaci se ne mogu učitati.";
       } finally {
@@ -467,6 +649,9 @@ async function saveGroup(form) {
   const name = form.get("name").trim();
   const coachIds = form.getAll("coachIds").map(String);
   if (!name || coachIds.length === 0) throw new Error("Unesite naziv i izaberite najmanje jednog trenera.");
+  if (coachIds.some((userId) => state.users.find((user) => user.id === userId)?.role === "cashier")) {
+    throw new Error("Blagajna ne može biti trener.");
+  }
   const existing = state.groups.find((group) => group.id === state.modal.id);
   const batch = writeBatch(state.db);
 
@@ -478,6 +663,13 @@ async function saveGroup(form) {
       canRecord: true,
       canReport: false,
     }));
+    state.users.filter((user) => user.role === "cashier").forEach((user) => {
+      batch.set(assignmentRef(user.id, newGroupRef.id), {
+        groupName: name,
+        canRecord: false,
+        canReport: false,
+      });
+    });
     await batch.commit();
     state.selectedGroupId = newGroupRef.id;
   } else {
@@ -526,15 +718,13 @@ async function savePayment(form) {
   const amount = Number(form.get("amount"));
   const note = form.get("note").trim();
   if (!group || !Number.isFinite(amount) || amount <= 0) throw new Error("Unesite ispravan iznos uplate.");
-  await setDoc(doc(state.db, "groups", group.id, "monthlyPayments", state.month, "payments", personId), {
-    month: state.month,
+  await recordCashPayment(state.db, {
+    uid: state.user.uid,
     groupId: group.id,
     personId,
+    month: state.month,
     amount,
-    paidAt: serverTimestamp(),
     note,
-    updatedBy: state.user.uid,
-    updatedAt: serverTimestamp(),
   });
   state.modal = null;
   await loadGroupData();
@@ -543,9 +733,16 @@ async function savePayment(form) {
 async function saveUser(form) {
   const name = form.get("name").trim();
   const email = form.get("email").trim();
-  const password = form.get("password");
-  if (!name || !email.includes("@") || password.length < 6) throw new Error("Provjerite ime, e-mail i lozinku.");
-  await httpsCallable(state.functions, "createUser")({ name, email, password });
+  const uid = form.get("uid").trim();
+  if (!name || !email.includes("@") || !uid || uid.length > 128 || uid.includes("/")) {
+    throw new Error("Provjerite ime, e-mail i UID postojećeg Firebase Auth naloga.");
+  }
+  await setDoc(doc(state.db, "users", uid), {
+    name,
+    email,
+    role: "member",
+    createdAt: serverTimestamp(),
+  });
   state.modal = null;
   await loadAdminData();
 }
@@ -560,6 +757,10 @@ async function loadAssignments(userId) {
 
 async function saveAccess(form) {
   const userId = state.modal.id;
+  const requestedRole = String(form.get("role") || "member");
+  if (!["member", "cashier"].includes(requestedRole)) {
+    throw new Error("Izaberite ispravnu korisničku ulogu.");
+  }
   const assignments = [];
   const changes = [];
   for (const group of state.groups) {
@@ -579,6 +780,10 @@ async function saveAccess(form) {
       throw new Error(`Dodijelite drugog trenera grupi „${group.name}“ prije uklanjanja posljednjeg trenera.`);
     }
     if (wasCoach !== becomesCoach) changes.push({ group, becomesCoach });
+  }
+  if (requestedRole === "cashier" &&
+      (assignments.length !== state.groups.length || assignments.some((assignment) => assignment.canRecord))) {
+    throw new Error("Blagajni dodijelite sve grupe i postavite svaku na „Samo pregled“.");
   }
 
   const existing = await getDocs(collection(state.db, "users", userId, "assignments"));
@@ -609,9 +814,78 @@ async function saveAccess(form) {
       coachIds: becomesCoach ? arrayUnion(userId) : arrayRemove(userId),
     });
   });
+  const currentUser = state.users.find((user) => user.id === userId);
+  if (currentUser && currentUser.role !== requestedRole) {
+    batch.update(doc(state.db, "users", userId), {
+      role: requestedRole,
+      roleUpdatedBy: state.user.uid,
+      roleUpdatedAt: serverTimestamp(),
+    });
+  }
   await batch.commit();
   state.modal = null;
   await loadAdminData();
+}
+
+async function confirmHandover(form) {
+  const receivedAmount = Number(form.get("receivedAmount"));
+  const note = form.get("note").trim();
+  const handover = state.cashHandovers.find((item) => item.id === state.modal.id);
+  if (!handover || !Number.isFinite(receivedAmount) || receivedAmount < 0) {
+    throw new Error("Provjerite iznos koji je stvarno primljen.");
+  }
+  if (Math.round(receivedAmount * 100) !== Math.round(Number(handover.expectedAmount) * 100) && !note) {
+    throw new Error("Za razliku u iznosu obavezno unesite napomenu.");
+  }
+  await confirmHandoverTransaction(state.db, {
+    uid: state.user.uid,
+    role: state.profile.role,
+    handoverId: handover.id,
+    receivedAmount,
+    note,
+  });
+  state.modal = null;
+  await loadCashData();
+}
+
+async function rejectHandover(form) {
+  const note = form.get("note").trim();
+  if (!note) throw new Error("Unesite razlog odbijanja.");
+  await rejectHandoverTransaction(state.db, {
+    uid: state.user.uid,
+    handoverId: state.modal.id,
+    note,
+  });
+  state.modal = null;
+  await loadCashData();
+}
+
+async function resolveDiscrepancy(form) {
+  const resolutionNote = form.get("resolutionNote").trim();
+  if (!resolutionNote) throw new Error("Unesite napomenu o razrješenju.");
+  await resolveDiscrepancyTransaction(state.db, {
+    uid: state.user.uid,
+    handoverId: state.modal.id,
+    resolutionNote,
+  });
+  state.modal = null;
+  await loadCashData();
+}
+
+async function setOpeningBalance(form) {
+  const amount = Number(form.get("amount"));
+  const note = form.get("note").trim();
+  if (!Number.isFinite(amount) || amount < 0 || !note) {
+    throw new Error("Unesite ispravan početni iznos i napomenu.");
+  }
+  await setOpeningBalanceTransaction(state.db, {
+    actorUid: state.user.uid,
+    userId: state.modal.id,
+    amount,
+    note,
+  });
+  state.modal = null;
+  await loadCashData();
 }
 
 async function deletePerson(personId) {
@@ -676,7 +950,9 @@ function exportCsv() {
       person.name,
       Number(person.monthlyAmount || 0).toFixed(2),
       payment ? Number(payment.amount || 0).toFixed(2) : "0.00",
-      payment ? (Number(payment.amount) < Number(person.monthlyAmount) ? "Djelimično" : "Uplaćeno") : "Nije evidentirano",
+      Number(person.monthlyAmount) <= 0 && !payment
+        ? "Bez naplate"
+        : payment ? (Number(payment.amount) < Number(person.monthlyAmount) ? "Djelimično" : "Uplaćeno") : "Nije evidentirano",
     ]);
   });
   const csv = rows.map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(";")).join("\r\n");
@@ -721,9 +997,14 @@ root.addEventListener("click", async (event) => {
       render();
       break;
     case "go-users":
+      if (state.profile.role !== "admin") break;
       state.page = "users";
       if (state.userGroupNames) render();
       else await withBusy(loadUserGroupNames);
+      break;
+    case "go-cash":
+      state.page = "cash";
+      await withBusy(loadCashData);
       break;
     case "select-group":
       state.selectedGroupId = id;
@@ -761,6 +1042,7 @@ root.addEventListener("click", async (event) => {
       render();
       break;
     case "edit-access":
+      if (state.profile.role !== "admin") break;
       state.modal = { type: "access", id, loading: true, assignments: new Map() };
       render();
       try {
@@ -770,6 +1052,24 @@ root.addEventListener("click", async (event) => {
         state.modal = null;
         state.notice = error.message || "Prava korisnika se ne mogu učitati.";
       }
+      render();
+      break;
+    case "confirm-handover":
+      state.modal = { type: "confirm-handover", id };
+      render();
+      break;
+    case "reject-handover":
+      state.modal = { type: "reject-handover", id };
+      render();
+      break;
+    case "resolve-discrepancy":
+      if (state.profile.role !== "admin") break;
+      state.modal = { type: "resolve-discrepancy", id };
+      render();
+      break;
+    case "set-opening-balance":
+      if (state.profile.role !== "admin") break;
+      state.modal = { type: "opening-balance", id };
       render();
       break;
     case "export-csv":
@@ -829,6 +1129,10 @@ root.addEventListener("submit", async (event) => {
     if (operation === "payment") await savePayment(data);
     if (operation === "user") await saveUser(data);
     if (operation === "access") await saveAccess(data);
+    if (operation === "confirm-handover") await confirmHandover(data);
+    if (operation === "reject-handover") await rejectHandover(data);
+    if (operation === "resolve-discrepancy") await resolveDiscrepancy(data);
+    if (operation === "opening-balance") await setOpeningBalance(data);
   });
 });
 
