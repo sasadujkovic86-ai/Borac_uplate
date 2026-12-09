@@ -5,41 +5,94 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.functions.FirebaseFunctions
+import com.google.firebase.firestore.SetOptions
+import com.google.firebase.firestore.DocumentSnapshot
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.text.SimpleDateFormat
+import java.time.format.DateTimeFormatter
 import java.util.Date
 import java.util.Locale
 import java.time.YearMonth
 import org.json.JSONObject
 
-private const val FUNCTIONS_REGION = "europe-west1"
 private const val ANDROID_PACKAGE_NAME = "ba.borac.uplate"
+private val MonthLabelFormatter = DateTimeFormatter.ofPattern("MMMM yyyy", Locale("bs", "BA"))
+
+private val BoracColorScheme = lightColorScheme(
+    primary = Color(0xFF124B8A),
+    onPrimary = Color.White,
+    secondary = Color(0xFFC62828),
+    onSecondary = Color.White,
+    background = Color(0xFFF5F7FA),
+    onBackground = Color(0xFF172033),
+    surface = Color.White,
+    onSurface = Color(0xFF172033),
+    surfaceVariant = Color(0xFFEAF0F6),
+    onSurfaceVariant = Color(0xFF4D596B),
+    error = Color(0xFFB3261E),
+    onError = Color.White,
+    outline = Color(0xFFB8C2D0)
+)
 
 data class AppUser(val id: String, val name: String, val email: String, val role: String)
 data class Group(val id: String, val name: String, val coachIds: Set<String> = emptySet())
 data class Person(val id: String, val name: String, val monthlyAmount: Double, val active: Boolean)
 data class Payment(val amount: Double, val paidAt: Long, val note: String)
 data class Assignment(val groupId: String, val groupName: String, val canRecord: Boolean, val canReport: Boolean)
+data class CashAccount(
+    val availableAmount: Double = 0.0,
+    val pendingAmount: Double = 0.0,
+    val pendingHandoverId: String? = null
+) {
+    val availableToHandOver: Double get() = (availableAmount - pendingAmount).coerceAtLeast(0.0)
+}
+data class CashHandover(
+    val id: String,
+    val trainerUid: String,
+    val trainerName: String,
+    val expectedAmount: Double,
+    val createdAt: Long,
+    val note: String
+)
+data class CashDiscrepancy(
+    val id: String,
+    val trainerName: String,
+    val expectedAmount: Double,
+    val receivedAmount: Double,
+    val differenceAmount: Double,
+    val note: String,
+    val direction: String,
+    val settledAmount: Double,
+    val remainingAmount: Double
+)
+data class CashPaymentResult(val payment: Payment, val availableAmount: Double)
 data class FirebaseConfig(
     val apiKey: String,
     val firebaseAppId: String,
@@ -56,19 +109,27 @@ data class GroupAccess(
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { MaterialTheme { BoracApp() } }
+        setContent { MaterialTheme(colorScheme = BoracColorScheme) { BoracApp() } }
     }
+}
+
+@Composable
+private fun BoracLogo(modifier: Modifier = Modifier) {
+    Image(
+        painter = painterResource(R.drawable.borac_logo),
+        contentDescription = "RK Borac",
+        contentScale = ContentScale.Fit,
+        modifier = modifier
+    )
 }
 
 private object Data {
     private lateinit var db: FirebaseFirestore
     private lateinit var auth: FirebaseAuth
-    private lateinit var functions: FirebaseFunctions
 
     fun connect(app: FirebaseApp) {
         db = FirebaseFirestore.getInstance(app)
         auth = FirebaseAuth.getInstance(app)
-        functions = FirebaseFunctions.getInstance(app, FUNCTIONS_REGION)
     }
 
     suspend fun profile(uid: String): AppUser {
@@ -145,27 +206,399 @@ private object Data {
         personId: String,
         month: String,
         amount: Double,
-        note: String,
-        uid: String
-    ): Payment {
-        db.collection("groups").document(groupId).collection("monthlyPayments").document(month)
-            .collection("payments").document(personId).set(
-                mapOf(
-                    "month" to month,
-                    "groupId" to groupId,
-                    "personId" to personId,
-                    "amount" to amount,
-                    "paidAt" to FieldValue.serverTimestamp(),
-                    "note" to note,
-                    "updatedBy" to uid,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-        return Payment(amount, System.currentTimeMillis(), note)
+        note: String
+    ): CashPaymentResult {
+        val amountCents = amount.toCents()
+        require(amountCents > 0 && note.length <= 500) { "Podaci o uplati nisu ispravni." }
+        require(Regex("^\\d{4}-(0[1-9]|1[0-2])$").matches(month)) { "Izabrani mjesec nije ispravan." }
+        val uid = auth.currentUser?.uid ?: throw IllegalStateException("Korisnik nije prijavljen.")
+        val paymentRef = db.collection("groups").document(groupId)
+            .collection("monthlyPayments").document(month).collection("payments").document(personId)
+        val eventRef = db.collection("cashLedger").document()
+        return db.runTransaction { transaction ->
+            val previousSnapshot = transaction.get(paymentRef)
+            val previous = previousSnapshot.takeIf { it.exists() }
+            val collectorUid = previous?.getString("cashCollectorUid")
+                ?: previous?.getString("updatedBy")
+                ?: previous?.getString("recordedBy")
+                ?: uid
+            val accountRef = db.collection("cashAccounts").document(collectorUid)
+            val accountSnapshot = transaction.get(accountRef)
+            if (previous != null && accountSnapshot.getString("pendingHandoverId") != null) {
+                throw IllegalStateException("Ne možete mijenjati postojeću uplatu dok predaja čeka potvrdu blagajne.")
+            }
+            val previousCents = if (previous == null) 0L else {
+                (previous.get("cashTrackedCents") as? Number)?.toLong()
+                    ?: ((previous.getDouble("amount") ?: 0.0) * 100).toLong()
+            }
+            val deltaCents = amountCents - previousCents
+            val availableCents = accountSnapshot.longField("availableCents") + deltaCents
+            val accountData = accountData(accountSnapshot).toMutableMap().apply {
+                put("availableCents", availableCents)
+                put("pendingCents", accountSnapshot.longField("pendingCents"))
+                put("pendingHandoverId", accountSnapshot.getString("pendingHandoverId"))
+                put("openingBalanceCents", accountSnapshot.longField("openingBalanceCents"))
+                put("openingBalanceSet", accountSnapshot.getBoolean("openingBalanceSet") == true)
+                put("activityCount", accountSnapshot.longField("activityCount") + 1)
+                put("lastEventId", eventRef.id)
+                put("updatedAt", FieldValue.serverTimestamp())
+            }
+            val paymentData = mutableMapOf<String, Any>(
+                "month" to month,
+                "groupId" to groupId,
+                "personId" to personId,
+                "amount" to amountCents / 100.0,
+                "amountCents" to amountCents,
+                "cashTrackedCents" to amountCents,
+                "cashCollectorUid" to collectorUid,
+                "recordedBy" to (previous?.getString("recordedBy") ?: previous?.getString("updatedBy") ?: uid),
+                "paidAt" to FieldValue.serverTimestamp(),
+                "note" to note.trim(),
+                "updatedBy" to uid,
+                "updatedAt" to FieldValue.serverTimestamp(),
+                "cashEventId" to eventRef.id
+            )
+            if (previous == null) paymentData["createdAt"] = FieldValue.serverTimestamp()
+            transaction.set(paymentRef, paymentData, SetOptions.merge())
+            transaction.set(accountRef, accountData)
+            transaction.set(eventRef, mapOf(
+                "type" to if (previous == null) "payment_collection" else "payment_adjustment",
+                "uid" to collectorUid,
+                "actorUid" to uid,
+                "deltaCents" to deltaCents,
+                "balanceAfterCents" to availableCents,
+                "groupId" to groupId,
+                "personId" to personId,
+                "month" to month,
+                "note" to note.trim(),
+                "createdAt" to FieldValue.serverTimestamp()
+            ))
+            CashPaymentResult(Payment(amountCents / 100.0, System.currentTimeMillis(), note), availableCents / 100.0)
+        }.await()
     }
 
-    suspend fun saveGroup(name: String, coachIds: Set<String>): Group {
+    suspend fun cashAccount(uid: String): CashAccount {
+        val snapshot = db.collection("cashAccounts").document(uid).get().await()
+        return CashAccount(
+            availableAmount = snapshot.longField("availableCents") / 100.0,
+            pendingAmount = snapshot.longField("pendingCents") / 100.0,
+            pendingHandoverId = snapshot.getString("pendingHandoverId")
+        )
+    }
+
+    suspend fun cashHandovers(): List<CashHandover> =
+        db.collection("cashHandovers").whereEqualTo("status", "pending").get().await().documents.map {
+            CashHandover(
+                id = it.id,
+                trainerUid = it.getString("trainerUid").orEmpty(),
+                trainerName = it.getString("trainerName").orEmpty(),
+                expectedAmount = it.longField("expectedCents") / 100.0,
+                createdAt = it.getTimestamp("createdAt")?.toDate()?.time ?: 0L,
+                note = it.getString("note").orEmpty()
+            )
+        }.sortedBy { it.createdAt }
+
+    suspend fun cashDiscrepancies(trainerUid: String? = null): List<CashDiscrepancy> {
+        val discrepancies = db.collection("cashDiscrepancies")
+            .whereEqualTo("status", "open")
+            .let { query -> if (trainerUid == null) query else query.whereEqualTo("trainerUid", trainerUid) }
+            .get().await().documents
+        return discrepancies.map {
+            val differenceCents = it.longField("differenceCents")
+            val settledCents = it.longField("settledCents")
+            val direction = it.getString("direction") ?: if (differenceCents >= 0) "shortage" else "surplus"
+            CashDiscrepancy(
+                id = it.id,
+                trainerName = it.getString("trainerName").orEmpty(),
+                expectedAmount = it.longField("expectedCents") / 100.0,
+                receivedAmount = it.longField("receivedCents") / 100.0,
+                differenceAmount = differenceCents / 100.0,
+                note = it.getString("note").orEmpty(),
+                direction = direction,
+                settledAmount = settledCents / 100.0,
+                remainingAmount = (if (it.contains("remainingCents")) {
+                    it.longField("remainingCents")
+                } else if (direction == "shortage") {
+                    differenceCents - settledCents
+                } else 0L).coerceAtLeast(0) / 100.0
+            )
+        }
+    }
+
+    suspend fun requestCashHandover(): String {
+        val uid = auth.currentUser?.uid ?: throw IllegalStateException("Korisnik nije prijavljen.")
+        val profileRef = db.collection("users").document(uid)
+        val accountRef = db.collection("cashAccounts").document(uid)
+        val handoverRef = db.collection("cashHandovers").document()
+        val eventRef = db.collection("cashLedger").document()
+        return db.runTransaction { transaction ->
+            val profile = transaction.get(profileRef)
+            val account = transaction.get(accountRef)
+            if (!profile.exists() || profile.getString("role") != "member") {
+                throw IllegalStateException("Ovaj nalog ne može predati trenersku gotovinu.")
+            }
+            if (account.getString("pendingHandoverId") != null || account.longField("pendingCents") != 0L) {
+                throw IllegalStateException("Već postoji predaja koja čeka potvrdu blagajne.")
+            }
+            val expectedCents = account.longField("availableCents")
+            require(expectedCents > 0) { "Nema raspoloživog pozitivnog iznosa za predaju." }
+            transaction.set(handoverRef, mapOf(
+                "trainerUid" to uid,
+                "trainerName" to (profile.getString("name") ?: profile.getString("email") ?: "Trener"),
+                "expectedCents" to expectedCents,
+                "receivedCents" to null,
+                "status" to "pending",
+                "note" to "",
+                "requestEventId" to eventRef.id,
+                "createdAt" to FieldValue.serverTimestamp()
+            ))
+            val accountData = accountData(account).toMutableMap().apply {
+                put("pendingCents", expectedCents)
+                put("pendingHandoverId", handoverRef.id)
+                put("lastEventId", eventRef.id)
+                put("updatedAt", FieldValue.serverTimestamp())
+            }
+            transaction.set(accountRef, accountData)
+            transaction.set(eventRef, mapOf(
+                "type" to "handover_requested",
+                "uid" to uid,
+                "actorUid" to uid,
+                "deltaCents" to 0L,
+                "balanceAfterCents" to expectedCents,
+                "handoverId" to handoverRef.id,
+                "reservedCents" to expectedCents,
+                "createdAt" to FieldValue.serverTimestamp()
+            ))
+            handoverRef.id
+        }.await()
+    }
+
+    suspend fun confirmCashHandover(handoverId: String, receivedAmount: Double, note: String) {
+        val uid = auth.currentUser?.uid ?: throw IllegalStateException("Korisnik nije prijavljen.")
+        val receivedCents = receivedAmount.toCents(allowZero = true)
+        require(note.length <= 1000) { "Napomena je preduga." }
+        val handoverRef = db.collection("cashHandovers").document(handoverId)
+        val cashierRef = db.collection("cashAccounts").document(uid)
+        val discrepancyRef = db.collection("cashDiscrepancies").document(handoverId)
+        val cashierEventRef = db.collection("cashLedger").document()
+        val trainerEventRef = db.collection("cashLedger").document()
+        db.runTransaction { transaction ->
+            val handover = transaction.get(handoverRef)
+            val actorProfile = transaction.get(db.collection("users").document(uid))
+            if (!handover.exists() || handover.getString("status") != "pending") {
+                throw IllegalStateException("Predaja ne postoji ili je već obrađena.")
+            }
+            val role = actorProfile.getString("role")
+            if (role != "admin" && role != "cashier") {
+                throw IllegalStateException("Samo blagajna ili administrator može potvrditi predaju.")
+            }
+            val trainerUid = handover.getString("trainerUid")
+                ?: throw IllegalStateException("Predaja nema trenera.")
+            require(trainerUid != uid) { "Ne možete potvrditi vlastitu predaju." }
+            val trainerRef = db.collection("cashAccounts").document(trainerUid)
+            val trainer = transaction.get(trainerRef)
+            val cashier = transaction.get(cashierRef)
+            val discrepancy = transaction.get(discrepancyRef)
+            val expectedCents = handover.longField("expectedCents")
+            val differenceCents = expectedCents - receivedCents
+            if (differenceCents != 0L && note.isBlank()) {
+                throw IllegalArgumentException("Za razliku u iznosu obavezno unesite napomenu.")
+            }
+            if (discrepancy.exists() || trainer.getString("pendingHandoverId") != handoverId ||
+                trainer.longField("pendingCents") != expectedCents ||
+                trainer.longField("availableCents") < expectedCents) {
+                throw IllegalStateException("Stanje predaje nije ispravno ili je već razriješeno.")
+            }
+            val trainerBalance = trainer.longField("availableCents") - expectedCents
+            val cashierBalance = cashier.longField("availableCents") + receivedCents
+            transaction.update(handoverRef, mapOf(
+                "status" to "confirmed",
+                "receivedCents" to receivedCents,
+                "discrepancyCents" to differenceCents,
+                "note" to note.trim(),
+                "confirmedBy" to uid,
+                "confirmedRole" to role,
+                "confirmedAt" to FieldValue.serverTimestamp(),
+                "trainerEventId" to trainerEventRef.id,
+                "cashierEventId" to cashierEventRef.id
+            ))
+            transaction.set(trainerRef, trainerAccountData(trainer, trainerBalance, 0L, null, trainerEventRef.id))
+            transaction.set(cashierRef, cashierAccountData(cashier, cashierBalance, cashierEventRef.id))
+            transaction.set(trainerEventRef, mapOf(
+                "type" to "handover_confirmed_out",
+                "uid" to trainerUid,
+                "actorUid" to uid,
+                "deltaCents" to -expectedCents,
+                "balanceAfterCents" to trainerBalance,
+                "handoverId" to handoverId,
+                "createdAt" to FieldValue.serverTimestamp()
+            ))
+            transaction.set(cashierEventRef, mapOf(
+                "type" to "handover_confirmed_in",
+                "uid" to uid,
+                "actorUid" to uid,
+                "deltaCents" to receivedCents,
+                "balanceAfterCents" to cashierBalance,
+                "handoverId" to handoverId,
+                "createdAt" to FieldValue.serverTimestamp()
+            ))
+            if (differenceCents != 0L) {
+                transaction.set(discrepancyRef, mapOf(
+                    "handoverId" to handoverId,
+                    "trainerUid" to trainerUid,
+                    "trainerName" to (handover.getString("trainerName") ?: "Trener"),
+                    "expectedCents" to expectedCents,
+                    "receivedCents" to receivedCents,
+                    "differenceCents" to differenceCents,
+                    "direction" to if (differenceCents > 0) "shortage" else "surplus",
+                    "note" to note.trim(),
+                    "status" to "open",
+                    "createdAt" to FieldValue.serverTimestamp()
+                ))
+            }
+        }.await()
+    }
+
+    suspend fun rejectCashHandover(handoverId: String, note: String) {
+        require(note.isNotBlank() && note.length <= 1000) { "Unesite razlog odbijanja." }
+        val uid = auth.currentUser?.uid ?: throw IllegalStateException("Korisnik nije prijavljen.")
+        val handoverRef = db.collection("cashHandovers").document(handoverId)
+        val eventRef = db.collection("cashLedger").document()
+        db.runTransaction { transaction ->
+            val handover = transaction.get(handoverRef)
+            val actorProfile = transaction.get(db.collection("users").document(uid))
+            if (!handover.exists() || handover.getString("status") != "pending") {
+                throw IllegalStateException("Predaja ne postoji ili je već obrađena.")
+            }
+            val role = actorProfile.getString("role")
+            if (role != "admin" && role != "cashier") {
+                throw IllegalStateException("Samo blagajna ili administrator može odbiti predaju.")
+            }
+            val trainerUid = handover.getString("trainerUid")
+                ?: throw IllegalStateException("Predaja nema trenera.")
+            val accountRef = db.collection("cashAccounts").document(trainerUid)
+            val account = transaction.get(accountRef)
+            if (account.getString("pendingHandoverId") != handoverId) {
+                throw IllegalStateException("Stanje predaje nije ispravno.")
+            }
+            transaction.update(handoverRef, mapOf(
+                "status" to "rejected",
+                "note" to note.trim(),
+                "rejectedBy" to uid,
+                "rejectedAt" to FieldValue.serverTimestamp(),
+                "decisionEventId" to eventRef.id
+            ))
+            transaction.set(accountRef, trainerAccountData(
+                account, account.longField("availableCents"), 0L, null, eventRef.id
+            ))
+            transaction.set(eventRef, mapOf(
+                "type" to "handover_rejected",
+                "uid" to trainerUid,
+                "actorUid" to uid,
+                "deltaCents" to 0L,
+                "balanceAfterCents" to account.longField("availableCents"),
+                "handoverId" to handoverId,
+                "note" to note.trim(),
+                "createdAt" to FieldValue.serverTimestamp()
+            ))
+        }.await()
+    }
+
+    suspend fun settleCashDiscrepancy(handoverId: String, amount: Double, note: String): Boolean {
+        val amountCents = amount.toCents()
+        require(amountCents > 0 && note.isNotBlank() && note.length <= 1000) {
+            "Unesite ispravan iznos i napomenu za naknadnu predaju."
+        }
+        val uid = auth.currentUser?.uid ?: throw IllegalStateException("Korisnik nije prijavljen.")
+        val discrepancyRef = db.collection("cashDiscrepancies").document(handoverId)
+        val accountRef = db.collection("cashAccounts").document(uid)
+        val eventRef = db.collection("cashLedger").document()
+        return db.runTransaction { transaction ->
+            val discrepancy = transaction.get(discrepancyRef)
+            val account = transaction.get(accountRef)
+            if (!discrepancy.exists() || discrepancy.getString("status") != "open" ||
+                discrepancy.getString("direction") != "shortage") {
+                throw IllegalStateException("Otvoren manjak nije pronađen.")
+            }
+            val settledCents = discrepancy.longField("settledCents")
+            val remainingCents = if (discrepancy.contains("remainingCents")) {
+                discrepancy.longField("remainingCents")
+            } else {
+                (discrepancy.longField("differenceCents") - settledCents).coerceAtLeast(0)
+            }
+            require(remainingCents > 0 && amountCents <= remainingCents) {
+                "Iznos je veći od preostalog manjka."
+            }
+            val newRemainingCents = remainingCents - amountCents
+            val fullySettled = newRemainingCents == 0L
+            val balanceAfterCents = account.longField("availableCents") + amountCents
+            val accountData = accountData(account).toMutableMap().apply {
+                put("availableCents", balanceAfterCents)
+                put("activityCount", account.longField("activityCount") + 1)
+                put("lastEventId", eventRef.id)
+                put("updatedAt", FieldValue.serverTimestamp())
+            }
+            val discrepancyUpdate = mutableMapOf<String, Any>(
+                "settledCents" to (settledCents + amountCents),
+                "remainingCents" to newRemainingCents,
+                "lastSettlementEventId" to eventRef.id,
+                "lastSettlementBy" to uid,
+                "lastSettlementAt" to FieldValue.serverTimestamp(),
+                "lastSettlementNote" to note.trim()
+            )
+            if (fullySettled) {
+                discrepancyUpdate.putAll(mapOf(
+                    "status" to "resolved",
+                    "resolutionNote" to note.trim(),
+                    "resolvedBy" to uid,
+                    "resolvedAt" to FieldValue.serverTimestamp()
+                ))
+            }
+            transaction.update(discrepancyRef, discrepancyUpdate)
+            transaction.set(accountRef, accountData)
+            transaction.set(eventRef, mapOf(
+                "type" to "discrepancy_settlement",
+                "uid" to uid,
+                "actorUid" to uid,
+                "deltaCents" to amountCents,
+                "balanceAfterCents" to balanceAfterCents,
+                "discrepancyId" to handoverId,
+                "note" to note.trim(),
+                "createdAt" to FieldValue.serverTimestamp()
+            ))
+            fullySettled
+        }.await()
+    }
+
+    suspend fun resolveCashDiscrepancy(handoverId: String, note: String) {
+        require(note.isNotBlank() && note.length <= 1000) { "Unesite napomenu o razrješenju razlike." }
+        val uid = auth.currentUser?.uid ?: throw IllegalStateException("Korisnik nije prijavljen.")
+        val discrepancyRef = db.collection("cashDiscrepancies").document(handoverId)
+        db.runTransaction { transaction ->
+            val discrepancy = transaction.get(discrepancyRef)
+            val profile = transaction.get(db.collection("users").document(uid))
+            val role = profile.getString("role")
+            if (!discrepancy.exists() || discrepancy.getString("status") != "open") {
+                throw IllegalStateException("Otvorena razlika nije pronađena.")
+            }
+            if (role != "admin" &&
+                !(role == "cashier" && discrepancy.getString("direction") == "surplus")) {
+                throw IllegalStateException("Blagajna može razriješiti višak; manjak se zatvara nakon predaje ostatka.")
+            }
+            transaction.update(discrepancyRef, mapOf(
+                "status" to "resolved",
+                "resolutionNote" to note.trim(),
+                "resolvedBy" to uid,
+                "resolvedAt" to FieldValue.serverTimestamp()
+            ))
+        }.await()
+    }
+
+    suspend fun saveGroup(name: String, coachIds: Set<String>, allUsers: List<AppUser>): Group {
         require(coachIds.isNotEmpty()) { "Grupi morate dodijeliti najmanje jednog trenera." }
+        require(allUsers.none { it.role == "cashier" && it.id in coachIds }) {
+            "Blagajna ne može biti trener."
+        }
         val cleanName = name.trim()
         val ref = db.collection("groups").document()
         val batch = db.batch()
@@ -181,12 +614,22 @@ private object Data {
                 "canReport" to false
             ))
         }
+        allUsers.filter { it.role == "cashier" }.forEach { cashier ->
+            batch.set(db.collection("users").document(cashier.id).collection("assignments").document(ref.id), mapOf(
+                "groupName" to cleanName,
+                "canRecord" to false,
+                "canReport" to false
+            ))
+        }
         batch.commit().await()
         return Group(ref.id, cleanName, coachIds)
     }
 
     suspend fun updateGroup(group: Group, name: String, coachIds: Set<String>, users: List<AppUser>): Group {
         require(coachIds.isNotEmpty()) { "Grupi morate dodijeliti najmanje jednog trenera." }
+        require(users.none { it.role == "cashier" && it.id in coachIds }) {
+            "Blagajna ne može biti trener."
+        }
         val cleanName = name.trim()
         val userIds = (users.map { it.id } + group.coachIds + coachIds).toSet()
         val pendingReads = userIds.associateWith { userId ->
@@ -336,16 +779,77 @@ private object Data {
         batch.commit().await()
     }
 
-    suspend fun createUser(name: String, email: String, password: String): AppUser {
-        val result = functions.getHttpsCallable("createUser")
-            .call(mapOf("name" to name.trim(), "email" to email.trim(), "password" to password))
-            .await()
-        val uid = ((result.getData() as? Map<*, *>)?.get("uid") as? String)
-            ?: throw IllegalStateException("Server nije vratio ID kreiranog korisnika.")
+    suspend fun createUser(name: String, email: String, uid: String): AppUser {
+        require(name.isNotBlank() && email.contains("@") && uid.isNotBlank() && uid.length <= 128 && '/' !in uid) {
+            "Unesite ime, e-mail i UID postojećeg Firebase Auth naloga."
+        }
+        db.collection("users").document(uid).set(mapOf(
+            "name" to name.trim(),
+            "email" to email.trim(),
+            "role" to "member",
+            "createdAt" to FieldValue.serverTimestamp()
+        )).await()
         return AppUser(uid, name.trim(), email.trim(), "member")
     }
 
+    private fun accountData(snapshot: DocumentSnapshot): Map<String, Any?> = mapOf(
+        "availableCents" to snapshot.longField("availableCents"),
+        "pendingCents" to snapshot.longField("pendingCents"),
+        "pendingHandoverId" to snapshot.getString("pendingHandoverId"),
+        "openingBalanceCents" to snapshot.longField("openingBalanceCents"),
+        "openingBalanceSet" to (snapshot.getBoolean("openingBalanceSet") == true),
+        "activityCount" to snapshot.longField("activityCount"),
+        "lastEventId" to snapshot.getString("lastEventId").orEmpty(),
+        "updatedAt" to FieldValue.serverTimestamp()
+    )
+
+    private fun trainerAccountData(
+        snapshot: DocumentSnapshot,
+        availableCents: Long,
+        pendingCents: Long,
+        pendingHandoverId: String?,
+        eventId: String,
+        activityIncrement: Long = 0
+    ): Map<String, Any?> = mapOf(
+        "availableCents" to availableCents,
+        "pendingCents" to pendingCents,
+        "pendingHandoverId" to pendingHandoverId,
+        "openingBalanceCents" to snapshot.longField("openingBalanceCents"),
+        "openingBalanceSet" to (snapshot.getBoolean("openingBalanceSet") == true),
+        "activityCount" to snapshot.longField("activityCount") + activityIncrement,
+        "lastEventId" to eventId,
+        "updatedAt" to FieldValue.serverTimestamp()
+    )
+
+    private fun cashierAccountData(
+        snapshot: DocumentSnapshot,
+        availableCents: Long,
+        eventId: String
+    ): Map<String, Any?> = mapOf(
+        "availableCents" to availableCents,
+        "pendingCents" to snapshot.longField("pendingCents"),
+        "pendingHandoverId" to snapshot.getString("pendingHandoverId"),
+        "openingBalanceCents" to snapshot.longField("openingBalanceCents"),
+        "openingBalanceSet" to (snapshot.getBoolean("openingBalanceSet") == true),
+        "activityCount" to snapshot.longField("activityCount") + 1,
+        "lastEventId" to eventId,
+        "updatedAt" to FieldValue.serverTimestamp()
+    )
+
     fun signOut() = auth.signOut()
+}
+
+private fun DocumentSnapshot.longField(field: String): Long = (get(field) as? Number)?.toLong() ?: 0L
+
+private fun Double.toCents(allowZero: Boolean = false): Long {
+    require(isFinite() && this <= 100_000_000.0 && if (allowZero) this >= 0 else this > 0) {
+        "Unesite ispravan iznos u KM."
+    }
+    val cents = Math.round(this * 100)
+    require(kotlin.math.abs(this * 100 - cents) <= 0.000001) {
+        "Iznos mora imati najviše dvije decimale."
+    }
+    return cents
 }
 
 private object DemoData {
@@ -683,7 +1187,11 @@ private fun FirebaseSetupScreen(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Text("Poveži Firebase projekat", style = MaterialTheme.typography.headlineSmall)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            BoracLogo(Modifier.size(52.dp))
+            Spacer(Modifier.width(10.dp))
+            Text("Poveži Firebase projekat", style = MaterialTheme.typography.headlineSmall)
+        }
         Text("U Firebase konzoli dodaj Android aplikaciju s ovim package name-om:")
         Text(ANDROID_PACKAGE_NAME, style = MaterialTheme.typography.titleMedium)
         Text("Preuzmi google-services.json i uvezi ga ovdje.")
@@ -734,7 +1242,7 @@ private fun ConnectedApp(onDemo: () -> Unit) {
         FirebaseAuth.getInstance().addAuthStateListener(listener)
         onDispose { FirebaseAuth.getInstance().removeAuthStateListener(listener) }
     }
-    if (firebaseUser == null) LoginScreen(onDemo) else MainScreen(firebaseUser!!.uid, onEnterDemo = onDemo)
+    if (firebaseUser == null) LoginScreen(onDemo) else MainScreen(firebaseUser!!.uid)
 }
 
 @Composable
@@ -745,7 +1253,11 @@ private fun LoginScreen(onDemo: () -> Unit) {
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
-        Text("Borac — evidencija uplata", style = MaterialTheme.typography.headlineSmall)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            BoracLogo(Modifier.size(64.dp))
+            Spacer(Modifier.width(12.dp))
+            Text("Borac — evidencija uplata", style = MaterialTheme.typography.headlineSmall)
+        }
         Spacer(Modifier.height(20.dp))
         OutlinedTextField(email, { email = it }, label = { Text("E-mail") }, modifier = Modifier.fillMaxWidth())
         OutlinedTextField(password, { password = it }, label = { Text("Lozinka") }, modifier = Modifier.fillMaxWidth())
@@ -787,8 +1299,7 @@ private fun LoginScreen(onDemo: () -> Unit) {
 private fun MainScreen(
     uid: String,
     demoMode: Boolean = false,
-    onExitDemo: () -> Unit = {},
-    onEnterDemo: () -> Unit = {}
+    onExitDemo: () -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
     var user by remember { mutableStateOf<AppUser?>(null) }
@@ -807,6 +1318,12 @@ private fun MainScreen(
     var retryCount by remember { mutableIntStateOf(0) }
     var dialog by remember { mutableStateOf<DialogState?>(null) }
     var pendingReportBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var generatingAllGroupsReport by remember { mutableStateOf(false) }
+    var cashDashboard by remember { mutableStateOf(false) }
+    var cashAccount by remember { mutableStateOf(CashAccount()) }
+    var cashHandovers by remember { mutableStateOf<List<CashHandover>>(emptyList()) }
+    var cashDiscrepancies by remember { mutableStateOf<List<CashDiscrepancy>>(emptyList()) }
+    var ownCashDiscrepancies by remember { mutableStateOf<List<CashDiscrepancy>>(emptyList()) }
     val context = LocalContext.current
     val pdfLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/pdf")
@@ -837,6 +1354,24 @@ private fun MainScreen(
         it.id in peopleByGroup && paymentCacheKey(it.id, month) in paymentsByMonth
     } == true
 
+    suspend fun refreshCashData(currentUser: AppUser) {
+        if (demoMode) {
+            cashAccount = CashAccount()
+            cashHandovers = emptyList()
+            cashDiscrepancies = emptyList()
+            ownCashDiscrepancies = emptyList()
+            return
+        }
+        cashAccount = Data.cashAccount(currentUser.id)
+        if (currentUser.role == "cashier" || currentUser.role == "admin") {
+            cashHandovers = Data.cashHandovers()
+            cashDiscrepancies = Data.cashDiscrepancies()
+            ownCashDiscrepancies = emptyList()
+        } else {
+            ownCashDiscrepancies = Data.cashDiscrepancies(currentUser.id)
+        }
+    }
+
     fun loadAccount() {
         scope.launch {
             busy = true
@@ -851,6 +1386,12 @@ private fun MainScreen(
                 writableGroups = access.writableGroups
                 reportableGroups = access.reportableGroups
                 users = managedUsers
+                refreshCashData(current)
+                selectedGroup = if (current.role != "admin" && access.groups.size == 1) {
+                    access.groups.single()
+                } else {
+                    null
+                }
                 message = null
             } catch (e: Exception) {
                 message = e.localizedMessage ?: "Podaci se ne mogu učitati."
@@ -868,6 +1409,31 @@ private fun MainScreen(
         }
     }
 
+    fun requestCashHandover() {
+        val current = user ?: return
+        scope.launch {
+            runOperation({
+                if (demoMode) throw IllegalStateException("Predaja gotovine nije dostupna u demo režimu.")
+                val handoverId = Data.requestCashHandover()
+                refreshCashData(current)
+                handoverId
+            }) {
+                message = "Predaja je poslana blagajni na potvrdu."
+            }
+        }
+    }
+
+    fun refreshCashDashboard() {
+        val current = user ?: return
+        scope.launch {
+            runOperation({
+                refreshCashData(current)
+            }) {
+                message = null
+            }
+        }
+    }
+
     fun refreshSelectedGroup() {
         val group = selectedGroup ?: return
         val selectedMonth = month
@@ -879,6 +1445,10 @@ private fun MainScreen(
                 val freshPayments = if (demoMode) {
                     DemoData.payments(group.id, selectedMonth.toString())
                 } else Data.payments(group.id, selectedMonth.toString())
+                if (!demoMode) user?.let {
+                    cashAccount = Data.cashAccount(it.id)
+                    ownCashDiscrepancies = Data.cashDiscrepancies(it.id)
+                }
                 peopleByGroup = peopleByGroup + (group.id to freshPeople)
                 paymentsByMonth = paymentsByMonth + (paymentCacheKey(group.id, selectedMonth) to freshPayments)
                 message = null
@@ -893,12 +1463,56 @@ private fun MainScreen(
 
     fun exportUnpaidReport(group: Group) {
         try {
-            val unpaidPeople = selectedPeople.filter { selectedPayments[it.id] == null }
+            val unpaidPeople = selectedPeople.filter {
+                it.monthlyAmount > 0.0 && selectedPayments[it.id] == null
+            }
             pendingReportBytes = createUnpaidPaymentsPdf(group.name, month.toString(), unpaidPeople)
             val safeGroupName = group.name.replace(Regex("[^A-Za-z0-9._-]"), "_")
             pdfLauncher.launch("neplacene_uplate_${safeGroupName}_${month}.pdf")
         } catch (e: Exception) {
             message = e.localizedMessage ?: "PDF izvještaj nije moguće napraviti."
+        }
+    }
+
+    fun exportAssignedGroupsReport() {
+        val reportGroups = groups.toList()
+        val reportMonth = month
+        if (reportGroups.isEmpty() || reportGroups.any { it.id !in reportableGroups }) {
+            message = "Za izvještaj svih grupa potrebno je PDF pravo za svaku dodijeljenu grupu."
+            return
+        }
+
+        scope.launch {
+            generatingAllGroupsReport = true
+            try {
+                var loadedPeopleByGroup = peopleByGroup
+                var loadedPaymentsByMonth = paymentsByMonth
+                val reportSections = mutableListOf<GroupPaymentsSection>()
+                for (group in reportGroups) {
+                    val people = loadedPeopleByGroup[group.id]
+                        ?: if (demoMode) DemoData.people(group.id) else Data.people(group.id)
+                    loadedPeopleByGroup = loadedPeopleByGroup + (group.id to people)
+
+                    val key = paymentCacheKey(group.id, reportMonth)
+                    val payments = loadedPaymentsByMonth[key]
+                        ?: if (demoMode) DemoData.payments(group.id, reportMonth.toString())
+                        else Data.payments(group.id, reportMonth.toString())
+                    loadedPaymentsByMonth = loadedPaymentsByMonth + (key to payments)
+
+                    reportSections.add(GroupPaymentsSection(group.name, people, payments))
+                }
+                peopleByGroup = loadedPeopleByGroup
+                paymentsByMonth = loadedPaymentsByMonth
+                pendingReportBytes = createAssignedGroupsPaymentsPdf(reportSections, reportMonth.toString())
+                pdfLauncher.launch("izvjestaj_sve_grupe_${reportMonth}.pdf")
+                message = null
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message = e.localizedMessage ?: "Zajednički PDF izvještaj nije moguće napraviti."
+            } finally {
+                generatingAllGroupsReport = false
+            }
         }
     }
 
@@ -938,18 +1552,36 @@ private fun MainScreen(
     }
 
     val currentUser = user
+    val canReportAllGroups = groups.isNotEmpty() && groups.all { it.id in reportableGroups }
 
-    Scaffold(topBar = {
+    Scaffold(containerColor = MaterialTheme.colorScheme.background, topBar = {
         TopAppBar(
-            title = { Text(selectedGroup?.name ?: "Borac — uplate") },
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    BoracLogo(Modifier.size(38.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (cashDashboard) "Blagajna" else selectedGroup?.name ?: "Borac — uplate")
+                }
+            },
             navigationIcon = {
-                if (selectedGroup != null) TextButton(onClick = { selectedGroup = null }) { Text("← Nazad") }
+                if (cashDashboard) {
+                    TextButton(onClick = { cashDashboard = false }) { Text("← Nazad") }
+                } else if (selectedGroup != null && (currentUser?.role == "admin" || groups.size > 1)) {
+                    TextButton(onClick = { selectedGroup = null }) { Text("← Nazad") }
+                }
             },
             actions = {
+                if (currentUser?.role == "cashier" || currentUser?.role == "admin") {
+                    TextButton(
+                        onClick = {
+                            cashDashboard = !cashDashboard
+                            if (cashDashboard) refreshCashDashboard()
+                        }
+                    ) { Text(if (cashDashboard) "Grupe" else "Blagajna") }
+                }
                 if (demoMode) {
                     TextButton(onClick = onExitDemo) { Text("Izađi iz demo") }
                 } else {
-                    TextButton(onClick = onEnterDemo) { Text("Demo") }
                     TextButton(onClick = { Data.signOut() }) { Text("Odjava") }
                 }
             }
@@ -965,6 +1597,22 @@ private fun MainScreen(
                     }
                 }
             }
+        } else if (cashDashboard) {
+            CashDashboardScreen(
+                modifier = Modifier.padding(padding),
+                account = cashAccount,
+                handovers = cashHandovers,
+                discrepancies = cashDiscrepancies,
+                isAdmin = currentUser.role == "admin",
+                isCashier = currentUser.role == "cashier",
+                isLoading = busy,
+                message = message,
+                onRefresh = { refreshCashDashboard() },
+                onConfirm = { handover -> dialog = DialogState.ConfirmCashHandover(handover) },
+                onReject = { handover -> dialog = DialogState.RejectCashHandover(handover) },
+                onSettle = { discrepancy -> dialog = DialogState.SettleCashDiscrepancy(discrepancy) },
+                onResolve = { discrepancy -> dialog = DialogState.ResolveCashDiscrepancy(discrepancy) }
+            )
         } else if (selectedGroup != null) {
             GroupScreen(
                 modifier = Modifier.padding(padding),
@@ -975,7 +1623,11 @@ private fun MainScreen(
                 isAdmin = currentUser.role == "admin",
                 canRecord = selectedGroup!!.id in writableGroups,
                 canReport = selectedGroup!!.id in reportableGroups,
+                canReportAllGroups = canReportAllGroups,
+                isGeneratingAllGroupsReport = generatingAllGroupsReport,
                 reportDataLoaded = reportDataLoaded,
+                cashAccount = cashAccount,
+                cashDiscrepancies = ownCashDiscrepancies,
                 message = message,
                 isLoading = loadingPeople || loadingPayments,
                 onMonthChange = {
@@ -984,6 +1636,8 @@ private fun MainScreen(
                 },
                 onRefresh = { refreshSelectedGroup() },
                 onExportReport = { exportUnpaidReport(selectedGroup!!) },
+                onExportAllGroupsReport = { exportAssignedGroupsReport() },
+                onRequestCashHandover = { requestCashHandover() },
                 onRecord = { person ->
                     dialog = DialogState.PaymentEntry(person, selectedPayments[person.id])
                 },
@@ -1002,6 +1656,18 @@ private fun MainScreen(
                             else -> "Pregled uplata"
                         }
                     )
+                    if (canReportAllGroups) {
+                        Button(
+                            onClick = { exportAssignedGroupsReport() },
+                            enabled = !busy && !generatingAllGroupsReport,
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                if (generatingAllGroupsReport) "Pripremam izvještaj..." else "Izvještaj svih grupa · PDF"
+                            )
+                        }
+                    }
                     if (demoMode) {
                         Text(
                             "DEMO — probni podaci su privremeni i ne šalju se u Firebase.",
@@ -1082,7 +1748,7 @@ private fun MainScreen(
                         when {
                             demoMode && existing == null -> DemoData.saveGroup(name, coachIds)
                             demoMode -> DemoData.updateGroup(existing!!, name, coachIds, users)
-                            existing == null -> Data.saveGroup(name, coachIds)
+                            existing == null -> Data.saveGroup(name, coachIds, users)
                             else -> Data.updateGroup(existing, name, coachIds, users)
                         }
                     }) { savedGroup ->
@@ -1153,12 +1819,13 @@ private fun MainScreen(
             dismissButton = { TextButton(onClick = { dialog = null }) { Text("Odustani") } }
         )
         is DialogState.UserEntry -> UserDialog(
+            demoMode = demoMode,
             onDismiss = { dialog = null },
-            onSave = { name, email, password ->
+            onSave = { name, email, uid ->
                 scope.launch {
                     runOperation({
-                        if (demoMode) DemoData.createUser(name, email, password)
-                        else Data.createUser(name, email, password)
+                        if (demoMode) DemoData.createUser(name, email, uid)
+                        else Data.createUser(name, email, uid)
                     }) { newUser ->
                         users = (users + newUser).sortedBy { it.name.lowercase() }
                         dialog = null
@@ -1203,13 +1870,19 @@ private fun MainScreen(
                     val key = paymentCacheKey(groupId, month)
                     runOperation({
                         if (demoMode) {
-                            DemoData.savePayment(groupId, currentDialog.person.id, month.toString(), amount, note, uid)
+                            val payment = DemoData.savePayment(groupId, currentDialog.person.id, month.toString(), amount, note, uid)
+                            CashPaymentResult(
+                                payment,
+                                cashAccount.availableAmount + amount - (currentDialog.payment?.amount ?: 0.0)
+                            )
                         } else {
-                            Data.savePayment(groupId, currentDialog.person.id, month.toString(), amount, note, uid)
+                            Data.savePayment(groupId, currentDialog.person.id, month.toString(), amount, note)
                         }
-                    }) { savedPayment ->
+                    }) { result ->
+                        val savedPayment = result.payment
                         val updated = paymentsByMonth[key].orEmpty() + (currentDialog.person.id to savedPayment)
                         paymentsByMonth = paymentsByMonth + (key to updated)
+                        cashAccount = cashAccount.copy(availableAmount = result.availableAmount)
                         dialog = null
                         message = null
                     }
@@ -1224,6 +1897,10 @@ private fun MainScreen(
             onSave = { assignments ->
                 scope.launch {
                     runOperation({
+                        if (currentDialog.user.role == "cashier" &&
+                            (assignments.size != groups.size || assignments.any { it.canRecord })) {
+                            throw IllegalArgumentException("Blagajna mora imati sve grupe samo za pregled.")
+                        }
                         if (demoMode) DemoData.replaceAssignments(currentDialog.user.id, assignments)
                         else Data.replaceAssignments(currentDialog.user.id, assignments, groups)
                     }) {
@@ -1236,6 +1913,81 @@ private fun MainScreen(
                         }
                         dialog = null
                         message = null
+                    }
+                }
+            }
+        )
+        is DialogState.ConfirmCashHandover -> CashConfirmDialog(
+            handover = currentDialog.handover,
+            onDismiss = { dialog = null },
+            onConfirm = { receivedAmount, note ->
+                scope.launch {
+                    runOperation({
+                        Data.confirmCashHandover(currentDialog.handover.id, receivedAmount, note)
+                        refreshCashData(currentUser ?: throw IllegalStateException("Korisnik nije prijavljen."))
+                    }) {
+                        dialog = null
+                        message = "Predaja je potvrđena."
+                    }
+                }
+            }
+        )
+        is DialogState.RejectCashHandover -> CashNoteDialog(
+            title = "Odbiti predaju?",
+            detail = "${currentDialog.handover.trainerName} · ${currentDialog.handover.expectedAmount.money()} KM",
+            label = "Razlog odbijanja",
+            confirmLabel = "Odbij",
+            onDismiss = { dialog = null },
+            onConfirm = { note ->
+                scope.launch {
+                    runOperation({
+                        Data.rejectCashHandover(currentDialog.handover.id, note)
+                        refreshCashData(currentUser ?: throw IllegalStateException("Korisnik nije prijavljen."))
+                    }) {
+                        dialog = null
+                        message = "Predaja je odbijena; iznos je vraćen u stanje trenera."
+                    }
+                }
+            }
+        )
+        is DialogState.ResolveCashDiscrepancy -> CashNoteDialog(
+            title = if (currentDialog.discrepancy.direction == "surplus") "Razriješiti višak?" else "Otpisati manjak?",
+            detail = "${currentDialog.discrepancy.trainerName} · ${currentDialog.discrepancy.differenceAmount.money()} KM",
+            label = "Napomena o razrješenju",
+            confirmLabel = if (currentDialog.discrepancy.direction == "surplus") "Razriješi višak" else "Otpiši manjak",
+            onDismiss = { dialog = null },
+            onConfirm = { note ->
+                scope.launch {
+                    runOperation({
+                        Data.resolveCashDiscrepancy(currentDialog.discrepancy.id, note)
+                        refreshCashData(currentUser ?: throw IllegalStateException("Korisnik nije prijavljen."))
+                    }) {
+                        dialog = null
+                        message = "Razlika je označena kao razriješena."
+                    }
+                }
+            }
+        )
+        is DialogState.SettleCashDiscrepancy -> CashSettleDialog(
+            discrepancy = currentDialog.discrepancy,
+            onDismiss = { dialog = null },
+            onConfirm = { amount, note ->
+                scope.launch {
+                    runOperation({
+                        val fullySettled = Data.settleCashDiscrepancy(
+                            currentDialog.discrepancy.id,
+                            amount,
+                            note
+                        )
+                        refreshCashData(currentUser ?: throw IllegalStateException("Korisnik nije prijavljen."))
+                        fullySettled
+                    }) { fullySettled ->
+                        dialog = null
+                        message = if (fullySettled) {
+                            "Manjak je u cijelosti predan i razriješen."
+                        } else {
+                            "Predaja ostatka je evidentirana."
+                        }
                     }
                 }
             }
@@ -1266,70 +2018,391 @@ private fun GroupScreen(
     isAdmin: Boolean,
     canRecord: Boolean,
     canReport: Boolean,
+    canReportAllGroups: Boolean,
+    isGeneratingAllGroupsReport: Boolean,
     reportDataLoaded: Boolean,
+    cashAccount: CashAccount,
+    cashDiscrepancies: List<CashDiscrepancy>,
     message: String?,
     isLoading: Boolean,
     onMonthChange: (YearMonth) -> Unit,
     onRefresh: () -> Unit,
     onExportReport: () -> Unit,
+    onExportAllGroupsReport: () -> Unit,
+    onRequestCashHandover: () -> Unit,
     onRecord: (Person) -> Unit,
     onEditPerson: (Person) -> Unit,
     onAddPerson: () -> Unit,
     onDeletePerson: (Person) -> Unit
 ) {
-    Column(modifier.fillMaxSize().padding(16.dp)) {
-        message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            TextButton(onClick = { onMonthChange(month.minusMonths(1)) }) { Text("‹") }
-            Text(month.toString(), style = MaterialTheme.typography.titleLarge)
-            TextButton(onClick = { onMonthChange(month.plusMonths(1)) }) { Text("›") }
-        }
-        TextButton(onClick = onRefresh, enabled = !isLoading) { Text("Osvježi podatke") }
-        if (canReport) {
-            Button(
-                onClick = onExportReport,
-                enabled = !isLoading && reportDataLoaded,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("Izvještaj neplaćenih · PDF")
-            }
-            Text(
-                "Prije izvoza osvježite podatke ako su drugi korisnici nedavno unosili uplate.",
-                style = MaterialTheme.typography.bodySmall
-            )
-        }
-        if (isLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if (isAdmin || canRecord) {
-            Button(onClick = onAddPerson, modifier = Modifier.fillMaxWidth()) { Text("Dodaj dijete") }
-        }
-        if (people.isEmpty() && !isLoading) Text("Nema evidentiranih osoba u ovoj grupi.")
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(people, key = { it.id }) { person ->
-                val payment = payments[person.id]
-                Card {
-                    Column(Modifier.fillMaxWidth().padding(14.dp)) {
-                        Text(person.name, style = MaterialTheme.typography.titleMedium)
-                        Text("Mjesečni iznos: ${person.monthlyAmount.money()} KM")
-                        if (payment != null) {
-                            val paidOn = if (payment.paidAt > 0) {
-                                SimpleDateFormat("dd.MM.yyyy", Locale.getDefault()).format(Date(payment.paidAt))
-                            } else {
-                                "datum nije dostupan"
+    Box(modifier.fillMaxSize()) {
+        Image(
+            painter = painterResource(R.drawable.borac_logo),
+            contentDescription = null,
+            contentScale = ContentScale.Fit,
+            modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 36.dp).alpha(0.14f)
+        )
+        Column(Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 6.dp)) {
+            message?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+            if (canRecord) {
+                Card(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+                ) {
+                    Column(
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Gotovina kod vas", style = MaterialTheme.typography.labelMedium)
+                                Text(
+                                    "${(cashAccount.availableAmount - cashAccount.pendingAmount).money()} KM",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = if (cashAccount.availableAmount - cashAccount.pendingAmount < 0) {
+                                        MaterialTheme.colorScheme.error
+                                    } else MaterialTheme.colorScheme.primary
+                                )
+                                if (cashAccount.availableAmount - cashAccount.pendingAmount < 0) {
+                                    Text("Saldo za poravnanje nakon korekcije.", style = MaterialTheme.typography.bodySmall)
+                                }
+                                if (cashAccount.pendingHandoverId != null) {
+                                    Text(
+                                        "Predaja čeka potvrdu: ${cashAccount.pendingAmount.money()} KM",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
                             }
-                            val status = if (payment.amount < person.monthlyAmount) "Djelimično uplaćeno" else "Uplaćeno"
-                            Text("$status: ${payment.amount.money()} KM · $paidOn")
-                        } else {
-                            Text("Nije evidentirano")
+                            if (cashAccount.pendingHandoverId == null && cashAccount.availableToHandOver > 0) {
+                                Button(
+                                    onClick = onRequestCashHandover,
+                                    enabled = !isLoading,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
+                                ) { Text("Predaj blagajni", style = MaterialTheme.typography.labelSmall) }
+                            }
                         }
-                        if (payment?.note?.isNotBlank() == true) Text("Napomena: ${payment.note}")
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (canRecord) Button(onClick = { onRecord(person) }) {
-                                Text(if (payment == null) "Evidentiraj uplatu" else "Izmijeni uplatu")
+                        if (cashDiscrepancies.isNotEmpty()) {
+                            HorizontalDivider()
+                            Text("Razlike za razjašnjenje", style = MaterialTheme.typography.labelMedium)
+                            cashDiscrepancies.forEach { discrepancy ->
+                                val isShortage = discrepancy.direction == "shortage"
+                                Text(
+                                    if (isShortage) {
+                                        "Manjak: ${discrepancy.remainingAmount.money()} KM za predati"
+                                    } else {
+                                        "Višak: ${kotlin.math.abs(discrepancy.differenceAmount).money()} KM"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (isShortage) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                                )
+                                Text("Napomena: ${discrepancy.note}", style = MaterialTheme.typography.bodySmall)
                             }
-                            if (isAdmin || canRecord) {
-                                TextButton(onClick = { onEditPerson(person) }) { Text("Uredi dijete / cijenu") }
+                        }
+                    }
+                }
+            }
+            Box(Modifier.fillMaxWidth().heightIn(min = 40.dp)) {
+                Row(
+                    Modifier.align(Alignment.Center),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(
+                        onClick = { onMonthChange(month.minusMonths(1)) },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                    ) { Text("‹") }
+                    Text(
+                        month.format(MonthLabelFormatter).replaceFirstChar { it.titlecase(Locale("bs", "BA")) },
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    TextButton(
+                        onClick = { onMonthChange(month.plusMonths(1)) },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                    ) { Text("›") }
+                }
+                TextButton(
+                    onClick = onRefresh,
+                    enabled = !isLoading,
+                    modifier = Modifier.align(Alignment.CenterEnd),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                ) { Text("Osvježi", style = MaterialTheme.typography.labelMedium) }
+            }
+            if (isLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            val canAddPerson = isAdmin || canRecord
+            val hasReportAction = canReport || canReportAllGroups
+            if (hasReportAction || canAddPerson) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (canReportAllGroups) {
+                        Button(
+                            onClick = onExportAllGroupsReport,
+                            enabled = !isLoading && !isGeneratingAllGroupsReport,
+                            modifier = if (canAddPerson) Modifier.weight(1f).heightIn(min = 34.dp) else Modifier.heightIn(min = 34.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                if (isGeneratingAllGroupsReport) "Pripremam..." else "Sve grupe · PDF",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    } else if (canReport) {
+                        Button(
+                            onClick = onExportReport,
+                            enabled = !isLoading && reportDataLoaded,
+                            modifier = if (canAddPerson) Modifier.weight(1f).heightIn(min = 34.dp) else Modifier.heightIn(min = 34.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text("Izvještaj · PDF", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                    if (canAddPerson) TextButton(
+                        onClick = onAddPerson,
+                        modifier = if (hasReportAction) Modifier.weight(1f).heightIn(min = 34.dp) else Modifier.heightIn(min = 34.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text("+ Dodaj dijete", color = MaterialTheme.colorScheme.secondary, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+            if (people.isEmpty() && !isLoading) {
+                Text("Nema evidentiranih osoba u ovoj grupi.", style = MaterialTheme.typography.bodySmall)
+            }
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(people, key = { it.id }) { person ->
+                    val payment = payments[person.id]
+                    val paidOn = payment?.let {
+                        if (it.paidAt > 0) {
+                            SimpleDateFormat("dd.MM.yyyy", Locale.getDefault()).format(Date(it.paidAt))
+                        } else {
+                            "datum nije dostupan"
+                        }
+                    }
+                    val isExempt = person.monthlyAmount <= 0.0
+                    val isPartialPayment = payment != null && payment.amount < person.monthlyAmount
+                    val paymentStatus = when {
+                        isExempt && payment == null -> "Bez naplate"
+                        payment == null -> "Nije evidentirano"
+                        isPartialPayment -> "Djelimično"
+                        else -> "Uplaćeno"
+                    }
+                    val statusBackground = when {
+                        isExempt && payment == null -> MaterialTheme.colorScheme.surfaceVariant
+                        payment == null -> Color(0xFFFFE8E6)
+                        isPartialPayment -> Color(0xFFFFF2D6)
+                        else -> Color(0xFFE8F2FC)
+                    }
+                    val statusForeground = when {
+                        isExempt && payment == null -> MaterialTheme.colorScheme.onSurfaceVariant
+                        payment == null -> MaterialTheme.colorScheme.secondary
+                        isPartialPayment -> Color(0xFF855D0B)
+                        else -> MaterialTheme.colorScheme.primary
+                    }
+                    Card(
+                        shape = RoundedCornerShape(12.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.68f)
+                        )
+                    ) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    person.name,
+                                    modifier = Modifier.weight(1f),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    "${person.monthlyAmount.money()} KM",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
                             }
-                            if (isAdmin) TextButton(onClick = { onDeletePerson(person) }) { Text("Obriši") }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = statusBackground,
+                                    contentColor = statusForeground
+                                ) {
+                                    Text(
+                                        paymentStatus,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1
+                                    )
+                                }
+                                if (payment != null) {
+                                    Text(
+                                        "${payment.amount.money()} KM · $paidOn",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            if (payment?.note?.isNotBlank() == true) {
+                                Text(
+                                    "Napomena: ${payment.note}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (canRecord && (!isExempt || payment != null)) Button(
+                                    onClick = { onRecord(person) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        if (payment == null) "Evidentiraj" else "Izmijeni",
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
+                                if (isAdmin || canRecord) {
+                                    TextButton(
+                                        onClick = { onEditPerson(person) },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                    ) { Text("Uredi", style = MaterialTheme.typography.labelMedium) }
+                                }
+                                if (isAdmin) TextButton(
+                                    onClick = { onDeletePerson(person) },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.secondary)
+                                ) {
+                                    Text("Obriši", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CashDashboardScreen(
+    modifier: Modifier,
+    account: CashAccount,
+    handovers: List<CashHandover>,
+    discrepancies: List<CashDiscrepancy>,
+    isAdmin: Boolean,
+    isCashier: Boolean,
+    isLoading: Boolean,
+    message: String?,
+    onRefresh: () -> Unit,
+    onConfirm: (CashHandover) -> Unit,
+    onReject: (CashHandover) -> Unit,
+    onSettle: (CashDiscrepancy) -> Unit,
+    onResolve: (CashDiscrepancy) -> Unit
+) {
+    LazyColumn(
+        modifier.fillMaxSize().padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column {
+                    Text(if (isAdmin) "Upravljanje gotovinom" else "Stanje blagajne", style = MaterialTheme.typography.titleLarge)
+                    if (!isAdmin) Text("${account.availableAmount.money()} KM potvrđeno", style = MaterialTheme.typography.titleMedium)
+                }
+                TextButton(onClick = onRefresh, enabled = !isLoading) { Text("Osvježi") }
+            }
+            message?.let {
+                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+            if (isLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            HorizontalDivider(Modifier.padding(vertical = 8.dp))
+            Text("Predaje na potvrdi", style = MaterialTheme.typography.titleMedium)
+        }
+        if (handovers.isEmpty()) {
+            item { Text("Nema predaja koje čekaju potvrdu.", style = MaterialTheme.typography.bodySmall) }
+        }
+        items(handovers, key = { it.id }) { handover ->
+            Card {
+                Column(
+                    Modifier.fillMaxWidth().padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Text(handover.trainerName, style = MaterialTheme.typography.titleSmall)
+                    Text("Očekivano: ${handover.expectedAmount.money()} KM", style = MaterialTheme.typography.bodyMedium)
+                    if (handover.createdAt > 0) {
+                        Text(
+                            SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()).format(Date(handover.createdAt)),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { onConfirm(handover) }, enabled = !isLoading) {
+                            Text("Prebroji i potvrdi")
+                        }
+                        TextButton(onClick = { onReject(handover) }, enabled = !isLoading) {
+                            Text("Odbij")
+                        }
+                    }
+                }
+            }
+        }
+        item {
+            HorizontalDivider(Modifier.padding(vertical = 8.dp))
+            Text("Otvorene razlike", style = MaterialTheme.typography.titleMedium)
+        }
+        if (discrepancies.isEmpty()) {
+            item { Text("Nema otvorenih razlika.", style = MaterialTheme.typography.bodySmall) }
+        }
+        items(discrepancies, key = { it.id }) { discrepancy ->
+            Card {
+                Column(
+                    Modifier.fillMaxWidth().padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    val kind = if (discrepancy.differenceAmount > 0) "Manjak" else "Višak"
+                    Text("${discrepancy.trainerName} · $kind ${kotlin.math.abs(discrepancy.differenceAmount).money()} KM")
+                    Text(
+                        "Očekivano ${discrepancy.expectedAmount.money()} KM · primljeno ${discrepancy.receivedAmount.money()} KM",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    if (discrepancy.direction == "shortage") {
+                        Text(
+                            "Naknadno primljeno ${discrepancy.settledAmount.money()} KM · preostalo ${discrepancy.remainingAmount.money()} KM",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    Text("Napomena: ${discrepancy.note}", style = MaterialTheme.typography.bodySmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (discrepancy.direction == "shortage") {
+                            Button(onClick = { onSettle(discrepancy) }, enabled = !isLoading) {
+                                Text("Evidentiraj ostatak")
+                            }
+                            if (isAdmin) {
+                                TextButton(onClick = { onResolve(discrepancy) }, enabled = !isLoading) {
+                                    Text("Otpiši manjak")
+                                }
+                            }
+                        } else if (isAdmin || isCashier) {
+                            TextButton(onClick = { onResolve(discrepancy) }, enabled = !isLoading) {
+                                Text("Razriješi višak")
+                            }
                         }
                     }
                 }
@@ -1342,6 +2415,10 @@ private sealed interface DialogState {
     data class GroupEntry(val group: Group? = null) : DialogState
     data class DeleteGroup(val group: Group) : DialogState
     data class DeletePerson(val person: Person) : DialogState
+    data class ConfirmCashHandover(val handover: CashHandover) : DialogState
+    data class RejectCashHandover(val handover: CashHandover) : DialogState
+    data class SettleCashDiscrepancy(val discrepancy: CashDiscrepancy) : DialogState
+    data class ResolveCashDiscrepancy(val discrepancy: CashDiscrepancy) : DialogState
     data object UserEntry : DialogState
     data class PersonEntry(val group: Group, val person: Person?) : DialogState
     data class PaymentEntry(val person: Person, val payment: Payment?) : DialogState
@@ -1367,7 +2444,7 @@ private fun GroupDialog(
             ) {
                 OutlinedTextField(name, { name = it }, label = { Text("Naziv grupe") })
                 Text("Treneri — odaberite najmanje jednog")
-                users.filter { it.role != "admin" }.forEach { user ->
+                users.filter { it.role != "admin" && it.role != "cashier" }.forEach { user ->
                     Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                         Checkbox(
                             checked = user.id in selectedCoachIds,
@@ -1382,7 +2459,7 @@ private fun GroupDialog(
                         }
                     }
                 }
-                if (users.none { it.role != "admin" }) {
+                if (users.none { it.role != "admin" && it.role != "cashier" }) {
                     Text("Prvo kreirajte barem jedan korisnički nalog za trenera.")
                 }
             }
@@ -1397,18 +2474,28 @@ private fun GroupDialog(
 }
 
 @Composable
-private fun UserDialog(onDismiss: () -> Unit, onSave: (String, String, String) -> Unit) {
+private fun UserDialog(
+    demoMode: Boolean,
+    onDismiss: () -> Unit,
+    onSave: (String, String, String) -> Unit
+) {
     var name by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
+    var uid by remember { mutableStateOf("") }
     AlertDialog(onDismissRequest = onDismiss, title = { Text("Novi korisnik") },
         text = { Column {
+            if (!demoMode) Text(
+                "Prvo kreirajte nalog u Firebase Authentication, pa ovdje unesite njegov UID. Lozinku ne unosite u aplikaciju.",
+                style = MaterialTheme.typography.bodySmall
+            )
             OutlinedTextField(name, { name = it }, label = { Text("Ime i prezime") })
             OutlinedTextField(email, { email = it }, label = { Text("E-mail") })
-            OutlinedTextField(password, { password = it }, label = { Text("Početna lozinka (min. 6 znakova)") })
+            if (!demoMode) OutlinedTextField(uid, { uid = it }, label = { Text("Firebase Auth UID") })
         } },
-        confirmButton = { TextButton(enabled = name.isNotBlank() && email.contains("@") && password.length >= 6,
-            onClick = { onSave(name, email, password) }) { Text("Kreiraj") } },
+        confirmButton = { TextButton(
+            enabled = name.isNotBlank() && email.contains("@") && (demoMode || uid.isNotBlank()),
+            onClick = { onSave(name, email, uid) }
+        ) { Text(if (demoMode) "Kreiraj" else "Dodaj profil") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Odustani") } })
 }
 
@@ -1421,6 +2508,7 @@ private fun PersonDialog(group: Group, person: Person?, onDismiss: () -> Unit, o
         text = { Column {
             OutlinedTextField(name, { name = it }, label = { Text("Ime i prezime") })
             OutlinedTextField(amount, { amount = it }, label = { Text("Mjesečni iznos (KM)") })
+            Text("Unesite 0 ako se ovoj osobi ne naplaćuje članarina.", style = MaterialTheme.typography.bodySmall)
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         } },
         confirmButton = { TextButton(onClick = {
@@ -1458,6 +2546,131 @@ private fun PaymentDialog(
 }
 
 @Composable
+private fun CashConfirmDialog(
+    handover: CashHandover,
+    onDismiss: () -> Unit,
+    onConfirm: (Double, String) -> Unit
+) {
+    var receivedAmount by remember(handover.id) { mutableStateOf(handover.expectedAmount.toString()) }
+    var note by remember(handover.id) { mutableStateOf("") }
+    var error by remember(handover.id) { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Potvrda predaje") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("${handover.trainerName} · očekivano ${handover.expectedAmount.money()} KM")
+                OutlinedTextField(
+                    receivedAmount,
+                    { receivedAmount = it },
+                    label = { Text("Stvarno primljeno (KM)") },
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    note,
+                    { note = it },
+                    label = { Text("Napomena za razliku") },
+                    minLines = 2
+                )
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val parsed = receivedAmount.replace(',', '.').toDoubleOrNull()
+                if (parsed == null || parsed < 0 || !parsed.isFinite()) {
+                    error = "Unesite ispravan primljeni iznos."
+                } else if (kotlin.math.abs(parsed - handover.expectedAmount) >= 0.005 && note.isBlank()) {
+                    error = "Za razliku u iznosu obavezno unesite napomenu."
+                } else {
+                    onConfirm(parsed, note.trim())
+                }
+            }) { Text("Potvrdi") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Odustani") } }
+    )
+}
+
+@Composable
+private fun CashSettleDialog(
+    discrepancy: CashDiscrepancy,
+    onDismiss: () -> Unit,
+    onConfirm: (Double, String) -> Unit
+) {
+    var amount by remember(discrepancy.id) { mutableStateOf(discrepancy.remainingAmount.toString()) }
+    var note by remember(discrepancy.id) { mutableStateOf("") }
+    var error by remember(discrepancy.id) { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Naknadna predaja manjka") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("${discrepancy.trainerName} · preostalo ${discrepancy.remainingAmount.money()} KM")
+                OutlinedTextField(
+                    amount,
+                    { amount = it },
+                    label = { Text("Stvarno primljeno (KM)") },
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    note,
+                    { note = it },
+                    label = { Text("Napomena") },
+                    minLines = 2
+                )
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val parsed = amount.replace(',', '.').toDoubleOrNull()
+                if (parsed == null || !parsed.isFinite() || parsed <= 0) {
+                    error = "Unesite ispravan primljeni iznos."
+                } else if (parsed - discrepancy.remainingAmount > 0.000001) {
+                    error = "Iznos ne može biti veći od preostalog manjka."
+                } else if (note.isBlank()) {
+                    error = "Unesite napomenu za naknadnu predaju."
+                } else {
+                    onConfirm(parsed, note.trim())
+                }
+            }) { Text("Evidentiraj") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Odustani") } }
+    )
+}
+
+@Composable
+private fun CashNoteDialog(
+    title: String,
+    detail: String,
+    label: String,
+    confirmLabel: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    var note by remember(title, detail) { mutableStateOf("") }
+    var error by remember(title, detail) { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(detail)
+                OutlinedTextField(note, { note = it }, label = { Text(label) }, minLines = 2)
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                if (note.isBlank()) error = "Ova napomena je obavezna."
+                else onConfirm(note.trim())
+            }) { Text(confirmLabel) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Odustani") } }
+    )
+}
+
+@Composable
 private fun AssignmentDialog(
     user: AppUser,
     groups: List<Group>,
@@ -1484,13 +2697,17 @@ private fun AssignmentDialog(
                 groups.forEach { group ->
                     val assignment = selected.firstOrNull { it.groupId == group.id }
                     Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                        Checkbox(checked = assignment != null, onCheckedChange = { checked ->
-                            selected = if (checked) selected + Assignment(group.id, group.name, false, false)
-                            else selected.filterNot { it.groupId == group.id }.toSet()
-                        })
+                        Checkbox(
+                            checked = assignment != null,
+                            enabled = user.role != "cashier" || assignment == null,
+                            onCheckedChange = { checked ->
+                                selected = if (checked) selected + Assignment(group.id, group.name, false, false)
+                                else selected.filterNot { it.groupId == group.id }.toSet()
+                            }
+                        )
                         Text(group.name)
                     }
-                    if (assignment != null) Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    if (assignment != null && user.role != "cashier") Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                         RadioButton(selected = !assignment.canRecord, onClick = {
                             selected = selected.filterNot { it.groupId == group.id }.toSet() +
                                 Assignment(group.id, group.name, false, assignment.canReport)

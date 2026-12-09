@@ -27,6 +27,7 @@ import {
   recordCashPayment,
   rejectCashHandover as rejectHandoverTransaction,
   resolveCashDiscrepancy as resolveDiscrepancyTransaction,
+  settleCashDiscrepancy,
   setCashOpeningBalance as setOpeningBalanceTransaction,
 } from "./cash-ledger.js";
 import "./style.css";
@@ -353,9 +354,15 @@ function renderCashPage() {
                 <div class="cash-row-main">
                   <strong>${escapeHtml(item.trainerName || "Trener")} · ${item.direction === "shortage" ? "Manjak" : "Višak"} ${money(Math.abs(Number(item.differenceAmount || 0)))}</strong>
                   <span>Očekivano ${money(item.expectedAmount)} · primljeno ${money(item.receivedAmount)}</span>
+                  ${item.direction === "shortage" ? `<span>Naknadno primljeno ${money(item.settledAmount)} · preostalo za predati ${money(item.remainingAmount)}</span>` : ""}
                   <span>Napomena: ${escapeHtml(item.note || "—")}</span>
                 </div>
-                ${isAdmin ? `<button class="secondary" data-action="resolve-discrepancy" data-id="${escapeHtml(item.id)}">Označi razriješeno</button>` : ""}
+                <div class="toolbar-buttons">
+                  ${item.direction === "shortage"
+                    ? `<button class="primary" data-action="settle-discrepancy" data-id="${escapeHtml(item.id)}">Evidentiraj predaju ostatka</button>
+                      ${isAdmin ? `<button class="secondary" data-action="resolve-discrepancy" data-id="${escapeHtml(item.id)}">Otpiši manjak</button>` : ""}`
+                    : `<button class="secondary" data-action="resolve-discrepancy" data-id="${escapeHtml(item.id)}">Razriješi višak</button>`}
+                </div>
               </article>
             `).join("") || `<p class="empty-cell">Nema otvorenih razlika.</p>`}
           </div>
@@ -460,11 +467,23 @@ function renderModal() {
     </section></div>`;
   }
   if (modal.type === "resolve-discrepancy") {
+    const discrepancy = state.cashDiscrepancies.find((item) => item.id === modal.id);
     return `<div class="overlay"><section class="modal-card" role="dialog" aria-modal="true">
-      <div class="modal-heading"><div><p class="eyebrow">RAZLIKA GOTOVINE</p><h2>Razriješi razliku</h2></div><button class="icon-button" data-action="close-modal">×</button></div>
+      <div class="modal-heading"><div><p class="eyebrow">RAZLIKA GOTOVINE</p><h2>${discrepancy?.direction === "surplus" ? "Razriješi višak" : "Otpiši manjak"}</h2></div><button class="icon-button" data-action="close-modal">×</button></div>
       <form data-form="resolve-discrepancy" class="stack">
         <label>Napomena o razrješenju</label><textarea name="resolutionNote" rows="3" maxlength="1000" required></textarea>
-        <div class="modal-actions"><button class="secondary" type="button" data-action="close-modal">Odustani</button><button class="primary" type="submit">Označi razriješeno</button></div>
+        <div class="modal-actions"><button class="secondary" type="button" data-action="close-modal">Odustani</button><button class="primary" type="submit">${discrepancy?.direction === "surplus" ? "Razriješi višak" : "Otpiši manjak"}</button></div>
+      </form>
+    </section></div>`;
+  }
+  if (modal.type === "settle-discrepancy") {
+    const discrepancy = state.cashDiscrepancies.find((item) => item.id === modal.id);
+    return `<div class="overlay"><section class="modal-card" role="dialog" aria-modal="true">
+      <div class="modal-heading"><div><p class="eyebrow">NAKNADNA PREDAJA</p><h2>${escapeHtml(discrepancy?.trainerName || "Trener")}</h2><p class="muted">Preostali manjak: ${money(discrepancy?.remainingAmount)}</p></div><button class="icon-button" data-action="close-modal">×</button></div>
+      <form data-form="settle-discrepancy" class="stack">
+        <label>Primljeno naknadno (KM)</label><input name="amount" type="number" min="0.01" max="${Number(discrepancy?.remainingAmount || 0).toFixed(2)}" step="0.01" required value="${Number(discrepancy?.remainingAmount || 0).toFixed(2)}" />
+        <label>Napomena</label><textarea name="note" rows="3" maxlength="1000" required></textarea>
+        <div class="modal-actions"><button class="secondary" type="button" data-action="close-modal">Odustani</button><button class="primary" type="submit">Evidentiraj prijem</button></div>
       </form>
     </section></div>`;
   }
@@ -543,12 +562,20 @@ async function loadCashData() {
   });
   state.cashDiscrepancies = discrepancies.docs.map((snapshot) => {
     const data = snapshot.data();
+    const differenceCents = Number(data.differenceCents || 0);
+    const settledCents = Number(data.settledCents || 0);
+    const direction = data.direction || (differenceCents >= 0 ? "shortage" : "surplus");
     return {
       id: snapshot.id,
       ...data,
       expectedAmount: Number(data.expectedCents || 0) / 100,
       receivedAmount: Number(data.receivedCents || 0) / 100,
-      differenceAmount: Number(data.differenceCents || 0) / 100,
+      differenceAmount: differenceCents / 100,
+      direction,
+      settledAmount: settledCents / 100,
+      remainingAmount: Number(
+        data.remainingCents ?? (direction === "shortage" ? Math.max(differenceCents - settledCents, 0) : 0),
+      ) / 100,
     };
   });
 }
@@ -872,6 +899,25 @@ async function resolveDiscrepancy(form) {
   await loadCashData();
 }
 
+async function settleDiscrepancy(form) {
+  const amount = Number(form.get("amount"));
+  const note = form.get("note").trim();
+  if (!Number.isFinite(amount) || amount <= 0 || !note) {
+    throw new Error("Unesite primljeni iznos i napomenu.");
+  }
+  const result = await settleCashDiscrepancy(state.db, {
+    uid: state.user.uid,
+    handoverId: state.modal.id,
+    amount,
+    note,
+  });
+  state.modal = null;
+  await loadCashData();
+  state.notice = result.fullySettled
+    ? "Manjak je u cijelosti predan i razriješen."
+    : `Predaja je evidentirana. Preostalo: ${money(result.remainingAmount)}.`;
+}
+
 async function setOpeningBalance(form) {
   const amount = Number(form.get("amount"));
   const note = form.get("note").trim();
@@ -1063,8 +1109,18 @@ root.addEventListener("click", async (event) => {
       render();
       break;
     case "resolve-discrepancy":
-      if (state.profile.role !== "admin") break;
+      {
+        const discrepancy = state.cashDiscrepancies.find((item) => item.id === id);
+        if (!discrepancy || (state.profile.role !== "admin" &&
+            !(state.profile.role === "cashier" && discrepancy.direction === "surplus"))) break;
+      }
       state.modal = { type: "resolve-discrepancy", id };
+      render();
+      break;
+    case "settle-discrepancy":
+      if (!["admin", "cashier"].includes(state.profile.role) ||
+          !state.cashDiscrepancies.some((item) => item.id === id && item.direction === "shortage")) break;
+      state.modal = { type: "settle-discrepancy", id };
       render();
       break;
     case "set-opening-balance":
@@ -1132,6 +1188,7 @@ root.addEventListener("submit", async (event) => {
     if (operation === "confirm-handover") await confirmHandover(data);
     if (operation === "reject-handover") await rejectHandover(data);
     if (operation === "resolve-discrepancy") await resolveDiscrepancy(data);
+    if (operation === "settle-discrepancy") await settleDiscrepancy(data);
     if (operation === "opening-balance") await setOpeningBalance(data);
   });
 });

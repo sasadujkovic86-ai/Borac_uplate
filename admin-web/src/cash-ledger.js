@@ -250,6 +250,8 @@ export async function confirmCashHandover(db, {
         receivedCents,
         differenceCents,
         direction: differenceCents > 0 ? "shortage" : "surplus",
+        settledCents: 0,
+        remainingCents: Math.max(differenceCents, 0),
         note: note.trim(),
         status: "open",
         createdAt: serverTimestamp(),
@@ -302,6 +304,76 @@ export async function rejectCashHandover(db, { uid, handoverId, note }) {
   });
 }
 
+export async function settleCashDiscrepancy(db, {
+  uid, handoverId, amount, note = "",
+}) {
+  const amountCents = toCents(amount);
+  if (typeof note !== "string" || !note.trim() || note.length > 1000) {
+    throw new Error("Unesite napomenu za naknadnu predaju.");
+  }
+  const discrepancyRef = doc(db, "cashDiscrepancies", handoverId);
+  const accountRef = doc(db, "cashAccounts", uid);
+  const eventRef = doc(collection(db, "cashLedger"));
+
+  return runTransaction(db, async (transaction) => {
+    const [discrepancySnapshot, accountSnapshot] = await Promise.all([
+      transaction.get(discrepancyRef),
+      transaction.get(accountRef),
+    ]);
+    if (!discrepancySnapshot.exists() || discrepancySnapshot.get("status") !== "open" ||
+        discrepancySnapshot.get("direction") !== "shortage") {
+      throw new Error("Otvoren manjak nije pronađen.");
+    }
+
+    const discrepancy = discrepancySnapshot.data();
+    const settledCents = Number(discrepancy.settledCents || 0);
+    const remainingCents = Number(
+      discrepancy.remainingCents ?? Math.max(Number(discrepancy.differenceCents || 0) - settledCents, 0),
+    );
+    if (!Number.isInteger(remainingCents) || remainingCents <= 0 || amountCents > remainingCents) {
+      throw new Error("Iznos je veći od preostalog manjka.");
+    }
+
+    const account = accountSnapshot.exists() ? accountSnapshot.data() : {};
+    const balanceAfterCents = normalizedAccount(account).availableCents + amountCents;
+    const newSettledCents = settledCents + amountCents;
+    const newRemainingCents = remainingCents - amountCents;
+    const eventId = eventRef.id;
+    const fullySettled = newRemainingCents === 0;
+
+    transaction.update(discrepancyRef, {
+      settledCents: newSettledCents,
+      remainingCents: newRemainingCents,
+      lastSettlementEventId: eventId,
+      lastSettlementBy: uid,
+      lastSettlementAt: serverTimestamp(),
+      lastSettlementNote: note.trim(),
+      ...(fullySettled ? {
+        status: "resolved",
+        resolutionNote: note.trim(),
+        resolvedBy: uid,
+        resolvedAt: serverTimestamp(),
+      } : {}),
+    });
+    transaction.set(accountRef, normalizedAccount(account, {
+      availableCents: balanceAfterCents,
+      activityCount: Number(account.activityCount ?? account.cashActivityCount ?? 0) + 1,
+      lastEventId: eventId,
+    }));
+    transaction.set(eventRef, {
+      type: "discrepancy_settlement",
+      uid,
+      actorUid: uid,
+      deltaCents: amountCents,
+      balanceAfterCents,
+      discrepancyId: handoverId,
+      note: note.trim(),
+      createdAt: serverTimestamp(),
+    });
+    return { remainingAmount: newRemainingCents / 100, fullySettled };
+  });
+}
+
 export async function resolveCashDiscrepancy(db, { uid, handoverId, resolutionNote }) {
   if (typeof resolutionNote !== "string" || !resolutionNote.trim() || resolutionNote.length > 1000) {
     throw new Error("Unesite napomenu o razrješenju razlike.");
@@ -309,8 +381,14 @@ export async function resolveCashDiscrepancy(db, { uid, handoverId, resolutionNo
   await runTransaction(db, async (transaction) => {
     const discrepancyRef = doc(db, "cashDiscrepancies", handoverId);
     const discrepancySnapshot = await transaction.get(discrepancyRef);
+    const profileSnapshot = await transaction.get(doc(db, "users", uid));
     if (!discrepancySnapshot.exists() || discrepancySnapshot.get("status") !== "open") {
       throw new Error("Otvorena razlika nije pronađena.");
+    }
+    const role = profileSnapshot.get("role");
+    if (role !== "admin" &&
+        !(role === "cashier" && discrepancySnapshot.get("direction") === "surplus")) {
+      throw new Error("Blagajna može razriješiti višak; manjak se zatvara nakon predaje ostatka.");
     }
     transaction.update(discrepancyRef, {
       status: "resolved",

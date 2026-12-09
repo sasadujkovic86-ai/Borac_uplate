@@ -5,9 +5,20 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function profileRole(uid) {
+      return get(/databases/$(database)/documents/users/$(uid)).data.get("role", "member");
+    }
+
     function admin() {
-      return signedIn()
-        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == "admin";
+      return signedIn() && profileRole(request.auth.uid) == "admin";
+    }
+
+    function cashier() {
+      return signedIn() && profileRole(request.auth.uid) == "cashier";
+    }
+
+    function cashManager() {
+      return admin() || cashier();
     }
 
     function assigned(groupId) {
@@ -15,14 +26,11 @@ service cloud.firestore {
         && exists(/databases/$(database)/documents/users/$(request.auth.uid)/assignments/$(groupId));
     }
 
-    function legacyCanRecord(groupId) {
-      return assigned(groupId)
-        && get(/databases/$(database)/documents/users/$(request.auth.uid)/assignments/$(groupId)).data.canRecord == true;
-    }
-
     function canRecord(groupId) {
       return admin()
-        || (legacyCanRecord(groupId)
+        || (!cashier()
+          && assigned(groupId)
+          && get(/databases/$(database)/documents/users/$(request.auth.uid)/assignments/$(groupId)).data.canRecord == true
           && (!('coachIds' in get(/databases/$(database)/documents/groups/$(groupId)).data)
             || request.auth.uid in get(/databases/$(database)/documents/groups/$(groupId)).data.coachIds));
     }
@@ -34,14 +42,717 @@ service cloud.firestore {
         && request.resource.data.coachIds.size() > 0;
     }
 
+    function validCents(value, allowZero) {
+      return value is int
+        && value <= 10000000000
+        && (allowZero ? value >= 0 : value > 0);
+    }
+
+    function ledgerPath(eventId) {
+      return /databases/$(database)/documents/cashLedger/$(eventId);
+    }
+
+    function accountPath(uid) {
+      return /databases/$(database)/documents/cashAccounts/$(uid);
+    }
+
+    function handoverPath(handoverId) {
+      return /databases/$(database)/documents/cashHandovers/$(handoverId);
+    }
+
+    function discrepancyPath(handoverId) {
+      return /databases/$(database)/documents/cashDiscrepancies/$(handoverId);
+    }
+
+    function paymentPath(groupId, month, personId) {
+      return /databases/$(database)/documents/groups/$(groupId)/monthlyPayments/$(month)/payments/$(personId);
+    }
+
+    function accountHasNewLedgerEvent(uid) {
+      let eventId = request.resource.data.lastEventId;
+      return eventId is string
+        && !exists(ledgerPath(eventId))
+        && existsAfter(ledgerPath(eventId))
+        && getAfter(ledgerPath(eventId)).data.uid == uid
+        && getAfter(ledgerPath(eventId)).data.actorUid == request.auth.uid
+        && getAfter(ledgerPath(eventId)).data.balanceAfterCents == request.resource.data.availableCents;
+    }
+
+    function paymentLedgerMatches(uid, eventId, event) {
+      let p = getAfter(paymentPath(event.groupId, event.month, event.personId)).data;
+      return existsAfter(paymentPath(event.groupId, event.month, event.personId))
+        && p.cashEventId == eventId
+        && p.cashCollectorUid == uid
+        && p.groupId == event.groupId
+        && p.personId == event.personId
+        && p.month == event.month
+        && event.actorUid == request.auth.uid
+        && canRecord(event.groupId);
+    }
+
+    function handoverLedgerMatches(eventId, event) {
+      let handover = getAfter(handoverPath(event.handoverId)).data;
+      return existsAfter(handoverPath(event.handoverId))
+        && (
+          (event.type == "handover_requested"
+            && handover.status == "pending"
+            && handover.requestEventId == eventId
+            && handover.trainerUid == event.uid)
+          || (event.type == "handover_confirmed_out"
+            && handover.status == "confirmed"
+            && handover.trainerEventId == eventId
+            && handover.trainerUid == event.uid)
+          || (event.type == "handover_confirmed_in"
+            && handover.status == "confirmed"
+            && handover.cashierEventId == eventId
+            && handover.confirmedBy == event.uid)
+          || (event.type == "handover_rejected"
+            && handover.status == "rejected"
+            && handover.decisionEventId == eventId
+            && handover.trainerUid == event.uid)
+        );
+    }
+
+    function discrepancyRemaining(discrepancy) {
+      return discrepancy.get("remainingCents",
+        discrepancy.get("direction", "") == "shortage"
+          ? discrepancy.get("differenceCents", 0) - discrepancy.get("settledCents", 0)
+          : 0);
+    }
+
+    function discrepancySettlementMatches(eventId, event) {
+      let path = discrepancyPath(event.discrepancyId);
+      let before = get(path).data;
+      let after = getAfter(path).data;
+      let settledBefore = before.get("settledCents", 0);
+      let remainingBefore = discrepancyRemaining(before);
+      let remainingAfter = remainingBefore - event.deltaCents;
+      return exists(path)
+        && existsAfter(path)
+        && before.status == "open"
+        && before.direction == "shortage"
+        && event.type == "discrepancy_settlement"
+        && event.actorUid == request.auth.uid
+        && event.uid == request.auth.uid
+        && event.deltaCents is int
+        && event.deltaCents > 0
+        && event.deltaCents <= remainingBefore
+        && event.discrepancyId is string
+        && after.handoverId == before.handoverId
+        && after.trainerUid == before.trainerUid
+        && after.differenceCents == before.differenceCents
+        && after.settledCents == settledBefore + event.deltaCents
+        && after.remainingCents == remainingAfter
+        && after.lastSettlementEventId == eventId
+        && after.lastSettlementBy == request.auth.uid
+        && after.lastSettlementAt == request.time
+        && after.lastSettlementNote == event.note
+        && after.status == (remainingAfter == 0 ? "resolved" : "open")
+        && (remainingAfter != 0
+          || (after.resolvedBy == request.auth.uid
+            && after.resolvedAt == request.time
+            && after.resolutionNote == event.note));
+    }
+
+    function validAccountShape() {
+      return request.resource.data.keys().hasAll([
+          "availableCents", "pendingCents", "pendingHandoverId",
+          "openingBalanceCents", "openingBalanceSet", "activityCount",
+          "lastEventId", "updatedAt"
+        ])
+        && request.resource.data.keys().hasOnly([
+          "availableCents", "pendingCents", "pendingHandoverId",
+          "openingBalanceCents", "openingBalanceSet", "activityCount",
+          "lastEventId", "updatedAt"
+        ])
+        && request.resource.data.availableCents is int
+        && request.resource.data.availableCents >= -10000000000
+        && request.resource.data.availableCents <= 10000000000
+        && validCents(request.resource.data.pendingCents, true)
+        && validCents(request.resource.data.openingBalanceCents, true)
+        && request.resource.data.openingBalanceSet is bool
+        && request.resource.data.activityCount is int
+        && request.resource.data.activityCount >= 0
+        && request.resource.data.lastEventId is string
+        && request.resource.data.updatedAt == request.time
+        && ((request.resource.data.pendingHandoverId == null && request.resource.data.pendingCents == 0)
+          || (request.resource.data.pendingHandoverId is string && request.resource.data.pendingCents > 0));
+    }
+
+    function accountEventIsPayment(uid, event) {
+      return event.type in ["payment_collection", "payment_adjustment"]
+        && event.actorUid == request.auth.uid
+        && canRecord(event.groupId)
+        && paymentLedgerMatches(uid, request.resource.data.lastEventId, event)
+        && request.resource.data.availableCents == resource.data.availableCents + event.deltaCents
+        && request.resource.data.pendingCents == resource.data.pendingCents
+        && request.resource.data.pendingHandoverId == resource.data.pendingHandoverId
+        && request.resource.data.openingBalanceCents == resource.data.openingBalanceCents
+        && request.resource.data.openingBalanceSet == resource.data.openingBalanceSet
+        && request.resource.data.activityCount == resource.data.activityCount + 1;
+    }
+
+    function accountEventIsOpening(uid, event) {
+      return event.type == "opening_balance"
+        && admin()
+        && event.actorUid == request.auth.uid
+        && event.deltaCents >= 0
+        && request.resource.data.availableCents == event.deltaCents
+        && request.resource.data.openingBalanceCents == event.deltaCents
+        && request.resource.data.openingBalanceSet == true
+        && request.resource.data.pendingCents == 0
+        && request.resource.data.pendingHandoverId == null
+        && request.resource.data.activityCount == 0
+        && profileRole(uid) == "member";
+    }
+
+    function accountEventIsHandoverRequest(uid, event) {
+      let handover = getAfter(handoverPath(event.handoverId)).data;
+      return event.type == "handover_requested"
+        && uid == request.auth.uid
+        && profileRole(uid) == "member"
+        && handover.trainerUid == uid
+        && handover.status == "pending"
+        && handover.expectedCents == event.reservedCents
+        && request.resource.data.availableCents == resource.data.availableCents
+        && request.resource.data.pendingHandoverId == event.handoverId
+        && request.resource.data.pendingCents == event.reservedCents
+        && resource.data.pendingHandoverId == null
+        && resource.data.pendingCents == 0
+        && request.resource.data.activityCount == resource.data.activityCount
+        && request.resource.data.openingBalanceCents == resource.data.openingBalanceCents
+        && request.resource.data.openingBalanceSet == resource.data.openingBalanceSet
+        && event.deltaCents == 0
+        && event.reservedCents == handover.expectedCents;
+    }
+
+    function accountEventIsHandoverOut(uid, event) {
+      let handover = getAfter(handoverPath(event.handoverId)).data;
+      return event.type == "handover_confirmed_out"
+        && cashManager()
+        && handover.status == "confirmed"
+        && handover.trainerUid == uid
+        && event.deltaCents == -handover.expectedCents
+        && request.resource.data.availableCents == resource.data.availableCents + event.deltaCents
+        && request.resource.data.pendingHandoverId == null
+        && request.resource.data.pendingCents == 0
+        && resource.data.pendingHandoverId == event.handoverId
+        && resource.data.pendingCents == handover.expectedCents
+        && request.resource.data.activityCount == resource.data.activityCount + 1
+        && request.resource.data.openingBalanceCents == resource.data.openingBalanceCents
+        && request.resource.data.openingBalanceSet == resource.data.openingBalanceSet;
+    }
+
+    function accountEventIsHandoverIn(uid, event) {
+      let handover = getAfter(handoverPath(event.handoverId)).data;
+      return event.type == "handover_confirmed_in"
+        && cashManager()
+        && handover.status == "confirmed"
+        && handover.confirmedBy == request.auth.uid
+        && handover.confirmedBy == uid
+        && event.deltaCents == handover.receivedCents
+        && request.resource.data.availableCents == resource.data.availableCents + event.deltaCents
+        && request.resource.data.pendingHandoverId == resource.data.pendingHandoverId
+        && request.resource.data.pendingCents == resource.data.pendingCents
+        && request.resource.data.activityCount == resource.data.activityCount + 1
+        && request.resource.data.openingBalanceCents == resource.data.openingBalanceCents
+        && request.resource.data.openingBalanceSet == resource.data.openingBalanceSet;
+    }
+
+    function accountEventIsHandoverRejected(uid, event) {
+      let handover = getAfter(handoverPath(event.handoverId)).data;
+      return event.type == "handover_rejected"
+        && cashManager()
+        && handover.status == "rejected"
+        && handover.trainerUid == uid
+        && event.deltaCents == 0
+        && request.resource.data.availableCents == resource.data.availableCents
+        && request.resource.data.pendingHandoverId == null
+        && request.resource.data.pendingCents == 0
+        && resource.data.pendingHandoverId == event.handoverId
+        && request.resource.data.activityCount == resource.data.activityCount
+        && request.resource.data.openingBalanceCents == resource.data.openingBalanceCents
+        && request.resource.data.openingBalanceSet == resource.data.openingBalanceSet;
+    }
+
+    function accountEventIsDiscrepancySettlement(uid, event) {
+      return event.type == "discrepancy_settlement"
+        && cashManager()
+        && uid == request.auth.uid
+        && event.actorUid == request.auth.uid
+        && event.deltaCents > 0
+        && discrepancySettlementMatches(request.resource.data.lastEventId, event)
+        && request.resource.data.availableCents == resource.data.availableCents + event.deltaCents
+        && request.resource.data.pendingCents == resource.data.pendingCents
+        && request.resource.data.pendingHandoverId == resource.data.pendingHandoverId
+        && request.resource.data.openingBalanceCents == resource.data.openingBalanceCents
+        && request.resource.data.openingBalanceSet == resource.data.openingBalanceSet
+        && request.resource.data.activityCount == resource.data.activityCount + 1;
+    }
+
+    function validAccountCreate(uid) {
+      let eventId = request.resource.data.lastEventId;
+      let event = getAfter(ledgerPath(eventId)).data;
+      return validAccountShape()
+        && accountHasNewLedgerEvent(uid)
+        && (
+          ((event.type == "payment_collection" || event.type == "payment_adjustment")
+            && paymentLedgerMatches(uid, eventId, event)
+            && request.resource.data.availableCents == event.deltaCents
+            && request.resource.data.pendingCents == 0
+            && request.resource.data.pendingHandoverId == null
+            && request.resource.data.openingBalanceCents == 0
+            && request.resource.data.openingBalanceSet == false
+            && request.resource.data.activityCount == 1)
+          || (accountEventIsOpening(uid, event)
+            && request.resource.data.availableCents == event.deltaCents)
+          || (event.type == "handover_confirmed_in"
+            && cashManager()
+            && event.actorUid == request.auth.uid
+            && event.uid == uid
+            && request.resource.data.availableCents == event.deltaCents
+            && request.resource.data.pendingCents == 0
+            && request.resource.data.pendingHandoverId == null
+            && request.resource.data.openingBalanceCents == 0
+            && request.resource.data.openingBalanceSet == false
+            && request.resource.data.activityCount == 1
+            && handoverLedgerMatches(eventId, event))
+          || (event.type == "discrepancy_settlement"
+            && cashManager()
+            && event.actorUid == request.auth.uid
+            && event.uid == uid
+            && request.resource.data.availableCents == event.deltaCents
+            && request.resource.data.pendingCents == 0
+            && request.resource.data.pendingHandoverId == null
+            && request.resource.data.openingBalanceCents == 0
+            && request.resource.data.openingBalanceSet == false
+            && request.resource.data.activityCount == 1
+            && discrepancySettlementMatches(eventId, event))
+        );
+    }
+
+    function validAccountUpdate(uid) {
+      let eventId = request.resource.data.lastEventId;
+      let event = getAfter(ledgerPath(eventId)).data;
+      return validAccountShape()
+        && accountHasNewLedgerEvent(uid)
+        && (
+          accountEventIsPayment(uid, event)
+          || (resource.data.activityCount == 0
+            && resource.data.openingBalanceSet == false
+            && resource.data.pendingHandoverId == null
+            && accountEventIsOpening(uid, event))
+          || accountEventIsHandoverRequest(uid, event)
+          || accountEventIsHandoverOut(uid, event)
+          || accountEventIsHandoverIn(uid, event)
+          || accountEventIsHandoverRejected(uid, event)
+          || accountEventIsDiscrepancySettlement(uid, event)
+        );
+    }
+
+    function validPaymentData(groupId, month, personId) {
+      return request.resource.data.groupId == groupId
+        && request.resource.data.keys().hasOnly([
+          "month", "groupId", "personId", "amount", "amountCents",
+          "cashTrackedCents", "cashCollectorUid", "recordedBy", "paidAt",
+          "note", "updatedBy", "updatedAt", "cashEventId", "createdAt",
+          "cashTrackedAmount"
+        ])
+        && request.resource.data.month == month
+        && month.matches("^[0-9]{4}-(0[1-9]|1[0-2])$")
+        && request.resource.data.personId == personId
+        && validCents(request.resource.data.amountCents, false)
+        && request.resource.data.amount is number
+        && request.resource.data.amount == request.resource.data.amountCents / 100
+        && request.resource.data.cashTrackedCents == request.resource.data.amountCents
+        && request.resource.data.cashCollectorUid is string
+        && request.resource.data.recordedBy is string
+        && request.resource.data.note is string
+        && request.resource.data.note.size() <= 500
+        && request.resource.data.updatedBy == request.auth.uid
+        && request.resource.data.paidAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.cashEventId is string
+        && exists(/databases/$(database)/documents/groups/$(groupId)/people/$(personId))
+        && get(/databases/$(database)/documents/groups/$(groupId)/people/$(personId)).data.get("active", true) == true;
+    }
+
+    function validPaymentCreate(groupId, month, personId) {
+      let eventId = request.resource.data.cashEventId;
+      let account = accountPath(request.auth.uid);
+      let event = getAfter(ledgerPath(eventId)).data;
+      return signedIn()
+        && canRecord(groupId)
+        && validPaymentData(groupId, month, personId)
+        && request.resource.data.cashCollectorUid == request.auth.uid
+        && request.resource.data.recordedBy == request.auth.uid
+        && !exists(ledgerPath(eventId))
+        && existsAfter(ledgerPath(eventId))
+        && event.type == "payment_collection"
+        && event.actorUid == request.auth.uid
+        && event.uid == request.auth.uid
+        && event.groupId == groupId
+        && event.month == month
+        && event.personId == personId
+        && event.deltaCents == request.resource.data.amountCents
+        && existsAfter(account)
+        && getAfter(account).data.lastEventId == eventId
+        && getAfter(account).data.availableCents ==
+          (exists(account) ? get(account).data.availableCents : 0) + event.deltaCents;
+    }
+
+    function validPaymentUpdate(groupId, month, personId) {
+      let eventId = request.resource.data.cashEventId;
+      let uid = request.resource.data.cashCollectorUid;
+      let account = accountPath(uid);
+      let event = getAfter(ledgerPath(eventId)).data;
+      let previousCollector = resource.data.get(
+        "cashCollectorUid",
+        resource.data.get("updatedBy", resource.data.get("recordedBy", request.auth.uid))
+      );
+      let deltaMatches = ("cashTrackedCents" in resource.data)
+        ? event.deltaCents == request.resource.data.cashTrackedCents - resource.data.cashTrackedCents
+        : ((request.resource.data.amount - resource.data.amount) >= event.deltaCents / 100 - 0.000001
+          && (request.resource.data.amount - resource.data.amount) <= event.deltaCents / 100 + 0.000001);
+      return signedIn()
+        && canRecord(groupId)
+        && validPaymentData(groupId, month, personId)
+        && uid == previousCollector
+        && request.resource.data.recordedBy ==
+          resource.data.get("recordedBy", resource.data.get("updatedBy", request.auth.uid))
+        && (!exists(account) || get(account).data.get("pendingHandoverId", null) == null)
+        && !exists(ledgerPath(eventId))
+        && existsAfter(ledgerPath(eventId))
+        && event.type == "payment_adjustment"
+        && event.actorUid == request.auth.uid
+        && event.uid == uid
+        && event.groupId == groupId
+        && event.month == month
+        && event.personId == personId
+        && deltaMatches
+        && existsAfter(account)
+        && getAfter(account).data.lastEventId == eventId
+        && getAfter(account).data.availableCents ==
+          (exists(account) ? get(account).data.availableCents : 0) + event.deltaCents;
+    }
+
+    function validHandoverCreate(handoverId) {
+      let data = request.resource.data;
+      let account = accountPath(data.trainerUid);
+      let event = getAfter(ledgerPath(data.requestEventId)).data;
+      return signedIn()
+        && data.keys().hasOnly([
+          "trainerUid", "trainerName", "expectedCents", "receivedCents",
+          "status", "note", "requestEventId", "createdAt"
+        ])
+        && profileRole(request.auth.uid) == "member"
+        && data.trainerUid == request.auth.uid
+        && data.trainerName is string
+        && validCents(data.expectedCents, false)
+        && data.receivedCents == null
+        && data.status == "pending"
+        && data.note == ""
+        && data.requestEventId is string
+        && data.createdAt == request.time
+        && existsAfter(account)
+        && getAfter(account).data.pendingHandoverId == handoverId
+        && getAfter(account).data.pendingCents == data.expectedCents
+        && getAfter(account).data.availableCents == data.expectedCents
+        && getAfter(account).data.lastEventId == data.requestEventId
+        && existsAfter(ledgerPath(data.requestEventId))
+        && event.type == "handover_requested"
+        && event.handoverId == handoverId
+        && event.reservedCents == data.expectedCents;
+    }
+
+    function validHandoverConfirm(handoverId) {
+      let before = resource.data;
+      let after = request.resource.data;
+      let trainerAccount = accountPath(before.trainerUid);
+      let cashierAccount = accountPath(request.auth.uid);
+      let trainerEvent = getAfter(ledgerPath(after.trainerEventId)).data;
+      let cashierEvent = getAfter(ledgerPath(after.cashierEventId)).data;
+      let difference = before.expectedCents - after.receivedCents;
+      let discrepancy = getAfter(discrepancyPath(handoverId)).data;
+      return cashManager()
+        && after.keys().hasOnly([
+          "trainerUid", "trainerName", "expectedCents", "receivedCents",
+          "status", "note", "requestEventId", "createdAt", "discrepancyCents",
+          "confirmedBy", "confirmedRole", "confirmedAt", "trainerEventId",
+          "cashierEventId"
+        ])
+        && before.status == "pending"
+        && after.status == "confirmed"
+        && after.trainerUid == before.trainerUid
+        && after.trainerName == before.trainerName
+        && after.expectedCents == before.expectedCents
+        && validCents(after.receivedCents, true)
+        && after.discrepancyCents == difference
+        && after.note is string
+        && after.note.size() <= 1000
+        && (difference == 0 || after.note.size() > 0)
+        && after.confirmedBy == request.auth.uid
+        && after.confirmedRole == profileRole(request.auth.uid)
+        && after.confirmedAt == request.time
+        && existsAfter(trainerAccount)
+        && getAfter(trainerAccount).data.availableCents ==
+          get(trainerAccount).data.availableCents - before.expectedCents
+        && getAfter(trainerAccount).data.pendingHandoverId == null
+        && getAfter(trainerAccount).data.pendingCents == 0
+        && getAfter(trainerAccount).data.lastEventId == after.trainerEventId
+        && existsAfter(cashierAccount)
+        && getAfter(cashierAccount).data.lastEventId == after.cashierEventId
+        && existsAfter(ledgerPath(after.trainerEventId))
+        && trainerEvent.type == "handover_confirmed_out"
+        && trainerEvent.uid == before.trainerUid
+        && trainerEvent.actorUid == request.auth.uid
+        && trainerEvent.handoverId == handoverId
+        && trainerEvent.deltaCents == -before.expectedCents
+        && existsAfter(ledgerPath(after.cashierEventId))
+        && cashierEvent.type == "handover_confirmed_in"
+        && cashierEvent.uid == request.auth.uid
+        && cashierEvent.actorUid == request.auth.uid
+        && cashierEvent.handoverId == handoverId
+        && cashierEvent.deltaCents == after.receivedCents
+        && (difference == 0
+          ? !existsAfter(discrepancyPath(handoverId))
+          : existsAfter(discrepancyPath(handoverId))
+            && discrepancy.status == "open"
+            && discrepancy.trainerUid == before.trainerUid
+            && discrepancy.expectedCents == before.expectedCents
+            && discrepancy.receivedCents == after.receivedCents
+            && discrepancy.differenceCents == difference
+            && discrepancy.note == after.note);
+    }
+
+    function validHandoverReject(handoverId) {
+      let before = resource.data;
+      let after = request.resource.data;
+      let account = accountPath(before.trainerUid);
+      let event = getAfter(ledgerPath(after.decisionEventId)).data;
+      return cashManager()
+        && after.keys().hasOnly([
+          "trainerUid", "trainerName", "expectedCents", "receivedCents",
+          "status", "note", "requestEventId", "createdAt",
+          "rejectedBy", "rejectedAt", "decisionEventId"
+        ])
+        && before.status == "pending"
+        && after.status == "rejected"
+        && after.trainerUid == before.trainerUid
+        && after.expectedCents == before.expectedCents
+        && after.note is string
+        && after.note.size() > 0
+        && after.note.size() <= 1000
+        && after.rejectedBy == request.auth.uid
+        && after.rejectedAt == request.time
+        && existsAfter(account)
+        && getAfter(account).data.availableCents == get(account).data.availableCents
+        && getAfter(account).data.pendingHandoverId == null
+        && getAfter(account).data.pendingCents == 0
+        && getAfter(account).data.lastEventId == after.decisionEventId
+        && existsAfter(ledgerPath(after.decisionEventId))
+        && event.type == "handover_rejected"
+        && event.uid == before.trainerUid
+        && event.actorUid == request.auth.uid
+        && event.handoverId == handoverId
+        && event.deltaCents == 0;
+    }
+
     match /users/{userId} {
       allow read: if admin() || (signedIn() && request.auth.uid == userId);
-      allow write: if false;
+      allow create: if admin()
+        && request.resource.data.keys().hasOnly(["name", "email", "role", "createdAt"])
+        && request.resource.data.keys().hasAll(["name", "email", "role", "createdAt"])
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.email is string
+        && request.resource.data.email.size() > 0
+        && request.resource.data.role == "member";
+      allow update: if admin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          "role", "roleUpdatedBy", "roleUpdatedAt"
+        ])
+        && request.resource.data.role in ["member", "cashier"]
+        && request.resource.data.roleUpdatedBy == request.auth.uid
+        && request.resource.data.roleUpdatedAt == request.time;
+      allow delete: if false;
 
       match /assignments/{groupId} {
         allow read: if admin() || (signedIn() && request.auth.uid == userId);
         allow write: if admin();
       }
+    }
+
+    match /cashAccounts/{userId} {
+      allow read: if admin() || cashier() || (signedIn() && request.auth.uid == userId);
+      allow create: if signedIn() && validAccountCreate(userId);
+      allow update: if signedIn() && validAccountUpdate(userId);
+      allow delete: if false;
+    }
+
+    match /cashLedger/{eventId} {
+      allow read: if admin() || cashier()
+        || (signedIn() && resource.data.uid == request.auth.uid);
+      allow create: if signedIn()
+        && request.resource.data.keys().hasAll(["type", "uid", "actorUid", "deltaCents", "balanceAfterCents", "createdAt"])
+        && request.resource.data.keys().hasOnly([
+          "type", "uid", "actorUid", "deltaCents", "balanceAfterCents",
+          "createdAt", "groupId", "personId", "month", "note",
+          "handoverId", "reservedCents", "discrepancyId"
+        ])
+        && request.resource.data.uid is string
+        && request.resource.data.actorUid == request.auth.uid
+        && request.resource.data.deltaCents is int
+        && request.resource.data.balanceAfterCents is int
+        && request.resource.data.createdAt == request.time
+        && existsAfter(accountPath(request.resource.data.uid))
+        && getAfter(accountPath(request.resource.data.uid)).data.lastEventId == eventId
+        && getAfter(accountPath(request.resource.data.uid)).data.availableCents == request.resource.data.balanceAfterCents
+        && (
+          ((request.resource.data.type == "payment_collection" || request.resource.data.type == "payment_adjustment")
+            && validPaymentEventData(eventId))
+          || (request.resource.data.type == "opening_balance"
+            && admin()
+            && request.resource.data.deltaCents >= 0
+            && profileRole(request.resource.data.uid) == "member"
+            && getAfter(accountPath(request.resource.data.uid)).data.openingBalanceSet == true
+            && getAfter(accountPath(request.resource.data.uid)).data.openingBalanceCents == request.resource.data.deltaCents)
+          || (request.resource.data.type == "discrepancy_settlement"
+            && cashManager()
+            && request.resource.data.discrepancyId is string
+            && discrepancySettlementMatches(eventId, request.resource.data))
+          || ((request.resource.data.type in [
+                "handover_requested", "handover_confirmed_out",
+                "handover_confirmed_in", "handover_rejected"
+              ])
+            && cashManagerOrTrainerEvent(request.resource.data, eventId))
+        );
+      allow update, delete: if false;
+    }
+
+    function validPaymentEventData(eventId) {
+      let event = request.resource.data;
+      let payment = getAfter(paymentPath(event.groupId, event.month, event.personId)).data;
+      return canRecord(event.groupId)
+        && existsAfter(paymentPath(event.groupId, event.month, event.personId))
+        && payment.cashEventId == eventId
+        && payment.cashCollectorUid == event.uid
+        && payment.groupId == event.groupId
+        && payment.month == event.month
+        && payment.personId == event.personId
+        && event.actorUid == request.auth.uid;
+    }
+
+    function cashManagerOrTrainerEvent(event, eventId) {
+      return event.type == "handover_requested"
+        ? (event.actorUid == event.uid
+          && profileRole(event.uid) == "member"
+          && handoverLedgerMatches(eventId, event))
+        : (cashManager()
+          && (event.type == "discrepancy_settlement"
+            ? discrepancySettlementMatches(eventId, event)
+            : handoverLedgerMatches(eventId, event)));
+    }
+
+    function validDiscrepancySettlement(handoverId) {
+      let before = resource.data;
+      let after = request.resource.data;
+      return cashManager()
+        && before.status == "open"
+        && before.direction == "shortage"
+        && after.keys().hasAll([
+          "lastSettlementEventId", "lastSettlementBy", "lastSettlementAt",
+          "lastSettlementNote"
+        ])
+        && after.keys().hasOnly([
+          "handoverId", "trainerUid", "trainerName", "expectedCents",
+          "receivedCents", "differenceCents", "direction", "note",
+          "status", "createdAt", "settledCents", "remainingCents",
+          "lastSettlementEventId", "lastSettlementBy", "lastSettlementAt",
+          "lastSettlementNote", "resolutionNote", "resolvedBy", "resolvedAt"
+        ])
+        && after.diff(before).affectedKeys().hasOnly([
+          "status", "settledCents", "remainingCents", "lastSettlementEventId",
+          "lastSettlementBy", "lastSettlementAt", "lastSettlementNote",
+          "resolutionNote", "resolvedBy", "resolvedAt"
+        ])
+        && after.lastSettlementEventId is string
+        && after.lastSettlementBy == request.auth.uid
+        && after.lastSettlementAt == request.time
+        && after.lastSettlementNote is string
+        && after.lastSettlementNote.size() > 0
+        && existsAfter(ledgerPath(after.lastSettlementEventId))
+        && getAfter(ledgerPath(after.lastSettlementEventId)).data.type == "discrepancy_settlement"
+        && getAfter(ledgerPath(after.lastSettlementEventId)).data.discrepancyId == handoverId
+        && getAfter(ledgerPath(after.lastSettlementEventId)).data.deltaCents > 0
+        && getAfter(ledgerPath(after.lastSettlementEventId)).data.note == after.lastSettlementNote
+        && discrepancySettlementMatches(
+          after.lastSettlementEventId,
+          getAfter(ledgerPath(after.lastSettlementEventId)).data
+        );
+    }
+
+    function validDiscrepancyResolution() {
+      return (admin() || (cashier() && resource.data.direction == "surplus"))
+        && resource.data.status == "open"
+        && request.resource.data.keys().hasOnly([
+          "handoverId", "trainerUid", "trainerName", "expectedCents",
+          "receivedCents", "differenceCents", "direction", "note",
+          "status", "createdAt", "settledCents", "remainingCents",
+          "lastSettlementEventId", "lastSettlementBy", "lastSettlementAt",
+          "lastSettlementNote", "resolutionNote", "resolvedBy", "resolvedAt"
+        ])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          "status", "resolutionNote", "resolvedBy", "resolvedAt"
+        ])
+        && request.resource.data.status == "resolved"
+        && request.resource.data.resolutionNote is string
+        && request.resource.data.resolutionNote.size() > 0
+        && request.resource.data.resolvedBy == request.auth.uid
+        && request.resource.data.resolvedAt == request.time;
+    }
+
+    match /cashHandovers/{handoverId} {
+      allow read: if admin() || cashier()
+        || (signedIn() && resource.data.trainerUid == request.auth.uid);
+      allow create: if validHandoverCreate(handoverId);
+      allow update: if request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          "status", "receivedCents", "discrepancyCents", "note",
+          "confirmedBy", "confirmedRole", "confirmedAt",
+          "trainerEventId", "cashierEventId", "rejectedBy",
+          "rejectedAt", "decisionEventId"
+        ])
+        && (validHandoverConfirm(handoverId) || validHandoverReject(handoverId));
+      allow delete: if false;
+    }
+
+    match /cashDiscrepancies/{handoverId} {
+      allow read: if admin() || cashier()
+        || (signedIn() && resource.data.trainerUid == request.auth.uid);
+      allow create: if cashManager()
+        && getAfter(handoverPath(handoverId)).data.status == "confirmed"
+        && getAfter(handoverPath(handoverId)).data.discrepancyCents != 0
+        && request.resource.data.keys().hasOnly([
+          "handoverId", "trainerUid", "trainerName", "expectedCents",
+          "receivedCents", "differenceCents", "direction", "note",
+          "status", "createdAt", "settledCents", "remainingCents"
+        ])
+        && request.resource.data.handoverId == handoverId
+        && request.resource.data.trainerUid == getAfter(handoverPath(handoverId)).data.trainerUid
+        && request.resource.data.expectedCents == getAfter(handoverPath(handoverId)).data.expectedCents
+        && request.resource.data.receivedCents == getAfter(handoverPath(handoverId)).data.receivedCents
+        && request.resource.data.differenceCents == getAfter(handoverPath(handoverId)).data.discrepancyCents
+        && request.resource.data.direction ==
+          (request.resource.data.differenceCents > 0 ? "shortage" : "surplus")
+        && request.resource.data.settledCents == 0
+        && request.resource.data.remainingCents ==
+          (request.resource.data.differenceCents > 0 ? request.resource.data.differenceCents : 0)
+        && request.resource.data.note == getAfter(handoverPath(handoverId)).data.note
+        && request.resource.data.status == "open"
+        && request.resource.data.createdAt == request.time;
+      allow update: if validDiscrepancySettlement(handoverId)
+        || validDiscrepancyResolution();
+      allow delete: if false;
     }
 
     match /groups/{groupId} {
@@ -77,16 +788,8 @@ service cloud.firestore {
 
       match /monthlyPayments/{month}/payments/{personId} {
         allow read: if admin() || assigned(groupId);
-        allow create, update: if canRecord(groupId)
-          && request.resource.data.month == month
-          && request.resource.data.groupId == groupId
-          && request.resource.data.personId == personId
-          && request.resource.data.amount is number
-          && request.resource.data.amount > 0
-          && request.resource.data.amount <= 100000000
-          && request.resource.data.paidAt is timestamp
-          && request.resource.data.note is string
-          && request.resource.data.updatedBy == request.auth.uid;
+        allow create: if validPaymentCreate(groupId, month, personId);
+        allow update: if validPaymentUpdate(groupId, month, personId);
         allow delete: if admin();
       }
     }
