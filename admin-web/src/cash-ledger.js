@@ -106,6 +106,149 @@ export async function recordCashPayment(db, {
   });
 }
 
+export async function recordCashDisbursement(db, {
+  actorUid, accountUid, destinationType, amount, recipient, note,
+}) {
+  if (!["bank_deposit", "cash_payout"].includes(destinationType) ||
+      typeof recipient !== "string" || !recipient.trim() || recipient.trim().length > 200 ||
+      typeof note !== "string" || !note.trim() || note.trim().length > 1000) {
+    throw new Error("Unesite ispravnu vrstu isplate, primaoca i svrhu.");
+  }
+  const amountCents = toCents(amount);
+  const accountRef = doc(db, "cashAccounts", accountUid);
+  const eventRef = doc(collection(db, "cashLedger"));
+
+  return runTransaction(db, async (transaction) => {
+    const accountSnapshot = await transaction.get(accountRef);
+    if (!accountSnapshot.exists()) throw new Error("Račun blagajne nije pronađen.");
+    const account = accountSnapshot.data();
+    const current = normalizedAccount(account);
+    if (current.pendingHandoverId || current.pendingCents > 0) {
+      throw new Error("Prvo razriješite predaju blagajne koja čeka potvrdu.");
+    }
+    if (amountCents > current.availableCents) {
+      throw new Error("Iznos je veći od raspoložive gotovine u blagajni.");
+    }
+
+    const balanceAfterCents = current.availableCents - amountCents;
+    transaction.set(accountRef, normalizedAccount(account, {
+      availableCents: balanceAfterCents,
+      activityCount: current.activityCount + 1,
+      lastEventId: eventRef.id,
+    }));
+    transaction.set(eventRef, {
+      type: "cash_disbursement",
+      destinationType,
+      recipient: recipient.trim(),
+      uid: accountUid,
+      actorUid,
+      deltaCents: -amountCents,
+      balanceAfterCents,
+      note: note.trim(),
+      createdAt: serverTimestamp(),
+    });
+    return { amount: amountCents / 100, availableAmount: balanceAfterCents / 100 };
+  });
+}
+
+export async function deleteCashPayment(db, {
+  uid, paymentRef, cashierUid = null, groupId, month, personId,
+}) {
+  if (!groupId || !/^\d{4}-(0[1-9]|1[0-2])$/.test(month) || !personId) {
+    throw new Error("Podaci o uplati nisu ispravni.");
+  }
+  const trainerEventRef = doc(collection(db, "cashLedger"));
+  const cashierEventRef = doc(collection(db, "cashLedger"));
+
+  return runTransaction(db, async (transaction) => {
+    const paymentSnapshot = await transaction.get(paymentRef);
+    if (!paymentSnapshot.exists()) return { deleted: false, reversedCents: 0 };
+
+    const payment = paymentSnapshot.data();
+    const amountCents = Number(payment.cashTrackedCents);
+    const collectorUid = payment.cashCollectorUid || payment.updatedBy || payment.recordedBy;
+    if (!Number.isInteger(amountCents) || amountCents <= 0 || !collectorUid) {
+      transaction.delete(paymentRef);
+      return { deleted: true, reversedCents: 0 };
+    }
+
+    const trainerAccountRef = doc(db, "cashAccounts", collectorUid);
+    const cashierAccountRef = cashierUid && cashierUid !== collectorUid
+      ? doc(db, "cashAccounts", cashierUid)
+      : null;
+    const trainerSnapshot = await transaction.get(trainerAccountRef);
+    const cashierSnapshot = cashierAccountRef ? await transaction.get(cashierAccountRef) : null;
+    if (!trainerSnapshot.exists()) {
+      throw new Error("Stanje gotovine kod trenera nije pronađeno; prvo uskladite račun.");
+    }
+    const trainer = trainerSnapshot.exists() ? trainerSnapshot.data() : {};
+    const cashier = cashierSnapshot?.exists() ? cashierSnapshot.data() : {};
+    const trainerAccount = normalizedAccount(trainer);
+    const cashierAccount = normalizedAccount(cashier);
+
+    if (trainerAccount.pendingHandoverId || trainerAccount.pendingCents > 0) {
+      throw new Error("Prvo razriješite predaju gotovine koja čeka potvrdu.");
+    }
+    if (cashierAccount.pendingHandoverId || cashierAccount.pendingCents > 0) {
+      throw new Error("Prvo razriješite predaju blagajne koja čeka potvrdu.");
+    }
+
+    const trainerDebitCents = Math.min(Math.max(trainerAccount.availableCents, 0), amountCents);
+    const cashierDebitCents = amountCents - trainerDebitCents;
+    if (cashierDebitCents > 0 &&
+        (!cashierAccountRef || cashierAccount.availableCents < cashierDebitCents)) {
+      throw new Error("Nema dovoljno evidentirane gotovine za korekciju. Provjerite stanje trenera i blagajne.");
+    }
+
+    const paymentDetails = {
+      groupId,
+      month,
+      personId,
+      paymentCents: amountCents,
+      note: "Korekcija zbog brisanja uplate",
+    };
+
+    if (trainerDebitCents > 0) {
+      const balanceAfterCents = trainerAccount.availableCents - trainerDebitCents;
+      transaction.set(trainerAccountRef, normalizedAccount(trainer, {
+        availableCents: balanceAfterCents,
+        activityCount: trainerAccount.activityCount + 1,
+        lastEventId: trainerEventRef.id,
+      }));
+      transaction.set(trainerEventRef, {
+        type: "payment_deletion",
+        uid: collectorUid,
+        actorUid: uid,
+        deltaCents: -trainerDebitCents,
+        balanceAfterCents,
+        ...paymentDetails,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    if (cashierDebitCents > 0 && cashierAccountRef) {
+      const balanceAfterCents = cashierAccount.availableCents - cashierDebitCents;
+      transaction.set(cashierAccountRef, normalizedAccount(cashier, {
+        availableCents: balanceAfterCents,
+        activityCount: cashierAccount.activityCount + 1,
+        lastEventId: cashierEventRef.id,
+      }));
+      transaction.set(cashierEventRef, {
+        type: "payment_deletion",
+        uid: cashierUid,
+        actorUid: uid,
+        deltaCents: -cashierDebitCents,
+        balanceAfterCents,
+        ...paymentDetails,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    transaction.delete(paymentRef);
+    return { deleted: true, reversedCents: amountCents };
+  });
+}
+
 export async function requestCashHandover(db, { uid }) {
   const accountRef = doc(db, "cashAccounts", uid);
   const profileRef = doc(db, "users", uid);
@@ -435,5 +578,40 @@ export async function setCashOpeningBalance(db, { actorUid, userId, amount, note
       createdAt: serverTimestamp(),
     });
     return amountCents / 100;
+  });
+}
+
+export async function resetCashAccountToZero(db, { actorUid, userId, note }) {
+  if (typeof note !== "string" || !note.trim() || note.length > 1000) {
+    throw new Error("Unesite razlog korekcije stanja.");
+  }
+  const accountRef = doc(db, "cashAccounts", userId);
+  const eventRef = doc(collection(db, "cashLedger"));
+
+  return runTransaction(db, async (transaction) => {
+    const accountSnapshot = await transaction.get(accountRef);
+    if (!accountSnapshot.exists()) throw new Error("Gotovinski račun nije pronađen.");
+    const account = accountSnapshot.data();
+    const current = normalizedAccount(account);
+    if (current.pendingHandoverId || current.pendingCents > 0) {
+      throw new Error("Prvo razriješite predaju gotovine koja čeka potvrdu.");
+    }
+    if (current.availableCents === 0) return 0;
+
+    transaction.set(accountRef, normalizedAccount(account, {
+      availableCents: 0,
+      activityCount: current.activityCount + 1,
+      lastEventId: eventRef.id,
+    }));
+    transaction.set(eventRef, {
+      type: "admin_balance_reset",
+      uid: userId,
+      actorUid,
+      deltaCents: -current.availableCents,
+      balanceAfterCents: 0,
+      note: note.trim(),
+      createdAt: serverTimestamp(),
+    });
+    return current.availableCents;
   });
 }

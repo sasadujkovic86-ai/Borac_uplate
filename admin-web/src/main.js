@@ -25,8 +25,11 @@ import {
 import {
   accountAmount,
   confirmCashHandover as confirmHandoverTransaction,
+  deleteCashPayment,
+  recordCashDisbursement as recordDisbursementTransaction,
   recordCashPayment,
   rejectCashHandover as rejectHandoverTransaction,
+  resetCashAccountToZero,
   resolveCashDiscrepancy as resolveDiscrepancyTransaction,
   settleCashDiscrepancy,
   setCashOpeningBalance as setOpeningBalanceTransaction,
@@ -51,6 +54,7 @@ const state = {
   cashDiscrepancies: [],
   cashHistoryHandovers: [],
   cashHistoryDiscrepancies: [],
+  cashHistoryDisbursements: [],
   cashHistoryLoaded: false,
   selectedGroupId: null,
   page: "groups",
@@ -306,9 +310,30 @@ function renderUsersPage() {
     </section>`;
 }
 
+function cashDisbursementAccounts() {
+  if (state.profile.role === "cashier") {
+    const account = state.cashAccounts.find((item) => item.id === state.user.uid);
+    return account && accountAmount(account, "availableCents") > 0
+      ? [{
+        id: state.user.uid,
+        name: state.profile.name || "Blagajna",
+        amount: accountAmount(account, "availableCents"),
+      }]
+      : [];
+  }
+  if (state.profile.role !== "admin") return [];
+  return state.users.filter((user) => user.role === "cashier").flatMap((user) => {
+    const account = state.cashAccounts.find((item) => item.id === user.id);
+    const amount = account ? accountAmount(account, "availableCents") : 0;
+    return amount > 0 ? [{ id: user.id, name: user.name || user.email || user.id, amount }] : [];
+  });
+}
+
 function renderCashPage() {
     const ownAccount = state.cashAccounts.find((account) => account.id === state.user.uid);
     const isAdmin = state.profile.role === "admin";
+    const isCashier = state.profile.role === "cashier";
+    const disbursementAccounts = cashDisbursementAccounts();
     const totalHeld = state.cashAccounts.reduce((sum, account) => sum + accountAmount(account, "availableCents"), 0);
     return `
       <section class="content">
@@ -333,6 +358,28 @@ function renderCashPage() {
                   : `<button class="secondary" data-action="set-opening-balance" data-id="${escapeHtml(user.id)}">Unesi početno stanje</button>`}
               </article>`;
             }).join("") || `<p class="empty-cell">Nema trenera za početno stanje.</p>`}
+          </div>
+        </section>` : ""}
+        ${isAdmin || isCashier ? `<section class="panel">
+          <div class="panel-heading">
+            <div><h2>Isplate i polaganja</h2><p class="muted">Evidentiraj polaganje gotovine na račun ili gotovinsku isplatu. Iznos se skida sa odabranog računa blagajne.</p></div>
+            <button class="primary" data-action="new-cash-disbursement" ${disbursementAccounts.length ? "" : "disabled"}>Nova isplata / polaganje</button>
+          </div>
+          ${disbursementAccounts.length ? "" : `<p class="empty-cell">Nema raspoložive gotovine za isplatu.</p>`}
+        </section>` : ""}
+        ${isAdmin ? `<section class="panel">
+          <div class="panel-heading"><div><h2>Korekcija stanja gotovine</h2><p class="muted">Samo administrator može postaviti stanje računa na nulu. Korekcija ostaje zabilježena u dnevniku.</p></div></div>
+          <div class="cash-list">
+            ${state.cashAccounts.filter((account) => accountAmount(account, "availableCents") !== 0).map((account) => {
+              const user = state.users.find((item) => item.id === account.id);
+              return `<article class="cash-row">
+                <div class="cash-row-main">
+                  <strong>${escapeHtml(user?.name || user?.email || account.id)}</strong>
+                  <span>Trenutno stanje: ${money(accountAmount(account, "availableCents"))}</span>
+                </div>
+                <button class="text-button danger-text" data-action="reset-cash-account" data-id="${escapeHtml(account.id)}">Postavi stanje na 0 KM</button>
+              </article>`;
+            }).join("") || `<p class="empty-cell">Sva gotovinska stanja su već nula.</p>`}
           </div>
         </section>` : ""}
         <section class="panel">
@@ -375,12 +422,20 @@ function renderCashPage() {
             `).join("") || `<p class="empty-cell">Nema otvorenih razlika.</p>`}
           </div>
         </section>
-        ${isAdmin ? `<section class="panel">
+        ${isAdmin || isCashier ? `<section class="panel">
           <div class="panel-heading">
-            <div><h2>Arhiva gotovinskih zapisa</h2><p class="muted">Dnevnik gotovine i stanja blagajne se čuvaju. Arhivu učitavamo samo kada je zatražena.</p></div>
+            <div><h2>Arhiva gotovinskih zapisa</h2><p class="muted">Dnevnik gotovine se čuva. Arhivu učitavamo samo kada je zatražena.</p></div>
             <button class="secondary" data-action="load-cash-history">${state.cashHistoryLoaded ? "Osvježi arhivu" : "Učitaj arhivu"}</button>
           </div>
           ${state.cashHistoryLoaded ? `<div class="cash-list">
+            ${state.cashHistoryDisbursements.map((item) => `
+              <article class="cash-row">
+                <div class="cash-row-main">
+                  <strong>${item.destinationType === "bank_deposit" ? "Polaganje na račun" : "Gotovinska isplata"} · ${money(Math.abs(Number(item.deltaCents || 0)) / 100)}</strong>
+                  <span>${escapeHtml(item.recipient || "")} · ${escapeHtml(item.note || "")}</span>
+                  <span>${prettyDate(item.createdAt)} · izvršio/la ${escapeHtml(state.users.find((user) => user.id === item.actorUid)?.name || item.actorUid || "—")}</span>
+                </div>
+              </article>`).join("")}
             ${state.cashHistoryHandovers.filter((item) => item.status !== "pending").map((item) => `
               <article class="cash-row">
                 <div class="cash-row-main">
@@ -388,7 +443,7 @@ function renderCashPage() {
                   <span>Očekivano ${money(Number(item.expectedCents || 0) / 100)} · primljeno ${money(Number(item.receivedCents || 0) / 100)}</span>
                   <span>${prettyDate(item.createdAt)} · ${escapeHtml(item.note || "Bez napomene")}</span>
                 </div>
-                <button class="text-button danger-text" data-action="delete-handover" data-id="${escapeHtml(item.id)}">Obriši zapis</button>
+                ${isAdmin ? `<button class="text-button danger-text" data-action="delete-handover" data-id="${escapeHtml(item.id)}">Obriši zapis</button>` : ""}
               </article>`).join("")}
             ${state.cashHistoryDiscrepancies.filter((item) => item.status !== "open").map((item) => `
               <article class="cash-row">
@@ -397,10 +452,11 @@ function renderCashPage() {
                   <span>${item.direction === "shortage" ? "Manjak" : "Višak"} ${money(Math.abs(Number(item.differenceCents || 0) / 100))}</span>
                   <span>${escapeHtml(item.note || "Bez napomene")}</span>
                 </div>
-                <button class="text-button danger-text" data-action="delete-discrepancy" data-id="${escapeHtml(item.id)}">Obriši zapis</button>
+                ${isAdmin ? `<button class="text-button danger-text" data-action="delete-discrepancy" data-id="${escapeHtml(item.id)}">Obriši zapis</button>` : ""}
               </article>`).join("")}
             ${!state.cashHistoryHandovers.some((item) => item.status !== "pending") &&
-              !state.cashHistoryDiscrepancies.some((item) => item.status !== "open")
+              !state.cashHistoryDiscrepancies.some((item) => item.status !== "open") &&
+              !state.cashHistoryDisbursements.length
               ? `<p class="empty-cell">Nema arhiviranih zapisa.</p>` : ""}
           </div>` : `<p class="muted">Učitavanje arhive preuzima dodatne Firestore dokumente.</p>`}
         </section>` : ""}
@@ -535,6 +591,29 @@ function renderModal() {
       </form>
     </section></div>`;
   }
+  if (modal.type === "cash-disbursement") {
+    const accounts = cashDisbursementAccounts();
+    const isAdmin = state.profile.role === "admin";
+    return `<div class="overlay"><section class="modal-card" role="dialog" aria-modal="true">
+      <div class="modal-heading"><div><p class="eyebrow">IZLAZ GOTOVINE</p><h2>Isplata ili polaganje</h2></div><button class="icon-button" data-action="close-modal">×</button></div>
+      <form data-form="cash-disbursement" class="stack">
+        <label>Vrsta transakcije</label>
+        <select name="destinationType" required>
+          <option value="cash_payout">Isplata u gotovini</option>
+          <option value="bank_deposit">Polaganje na račun</option>
+        </select>
+        ${isAdmin ? `<label>Račun blagajne</label>
+          <select name="accountUid" required>
+            ${accounts.map((account) => `<option value="${escapeHtml(account.id)}">${escapeHtml(account.name)} · ${money(account.amount)}</option>`).join("")}
+          </select>` : `<input type="hidden" name="accountUid" value="${escapeHtml(state.user.uid)}" />
+          <small class="muted">Stanje blagajne: ${money(accounts[0]?.amount || 0)}</small>`}
+        <label>Banka / račun ili primalac</label><input name="recipient" required maxlength="200" />
+        <label>Svrha / napomena</label><textarea name="note" rows="3" maxlength="1000" required></textarea>
+        <label>Iznos (KM)</label><input name="amount" type="number" min="0.01" max="100000000" step="0.01" required />
+        <div class="modal-actions"><button class="secondary" type="button" data-action="close-modal">Odustani</button><button class="primary" type="submit" ${accounts.length ? "" : "disabled"}>Sačuvaj isplatu</button></div>
+      </form>
+    </section></div>`;
+  }
   return "";
 }
 
@@ -618,10 +697,13 @@ async function loadCashData() {
 }
 
 async function loadCashHistory() {
-  if (state.profile.role !== "admin") throw new Error("Samo administrator može pregledati arhivu.");
-  const [handovers, discrepancies] = await Promise.all([
+  if (!["admin", "cashier"].includes(state.profile.role)) {
+    throw new Error("Samo blagajna ili administrator mogu pregledati arhivu.");
+  }
+  const [handovers, discrepancies, disbursements] = await Promise.all([
     getDocs(collection(state.db, "cashHandovers")),
     getDocs(collection(state.db, "cashDiscrepancies")),
+    getDocs(query(collection(state.db, "cashLedger"), where("type", "==", "cash_disbursement"))),
   ]);
   state.cashHistoryHandovers = handovers.docs.map((snapshot) => ({
     id: snapshot.id,
@@ -631,6 +713,10 @@ async function loadCashHistory() {
     id: snapshot.id,
     ...snapshot.data(),
   }));
+  state.cashHistoryDisbursements = disbursements.docs.map((snapshot) => ({
+    id: snapshot.id,
+    ...snapshot.data(),
+  })).sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
   state.cashHistoryLoaded = true;
 }
 
@@ -991,58 +1077,135 @@ async function setOpeningBalance(form) {
   await loadCashData();
 }
 
+async function saveCashDisbursement(form) {
+  if (!["admin", "cashier"].includes(state.profile.role)) {
+    throw new Error("Samo blagajna ili administrator mogu evidentirati izlaz gotovine.");
+  }
+  const result = await recordDisbursementTransaction(state.db, {
+    actorUid: state.user.uid,
+    accountUid: state.profile.role === "admin" ? form.get("accountUid") : state.user.uid,
+    destinationType: form.get("destinationType"),
+    amount: Number(form.get("amount")),
+    recipient: form.get("recipient"),
+    note: form.get("note"),
+  });
+  state.modal = null;
+  await loadCashData();
+  if (state.cashHistoryLoaded) await loadCashHistory();
+  state.notice = `Isplata je evidentirana. Preostalo u blagajni: ${money(result.availableAmount)}.`;
+}
+
+async function resetCashAccount(userId) {
+  if (state.profile.role !== "admin") throw new Error("Samo administrator može korigovati stanje gotovine.");
+  const account = state.cashAccounts.find((item) => item.id === userId);
+  if (!account) throw new Error("Gotovinski račun nije pronađen.");
+  const user = state.users.find((item) => item.id === userId);
+  const amount = accountAmount(account, "availableCents");
+  if (amount === 0) return;
+  const note = window.prompt(
+    `Razlog za postavljanje stanja korisnika ${user?.name || userId} na nulu:`,
+    "Reset testnog stanja",
+  );
+  if (note === null) return;
+  if (!note.trim()) throw new Error("Unesite razlog korekcije stanja.");
+  if (!window.confirm(`Postaviti stanje ${money(amount)} kod korisnika ${user?.name || userId} na 0 KM? Korekcija će ostati u dnevniku.`)) return;
+  await resetCashAccountToZero(state.db, {
+    actorUid: state.user.uid,
+    userId,
+    note,
+  });
+  await loadCashData();
+}
+
 async function deletePerson(personId) {
   const group = currentGroup();
   if (!group) return;
-  if (!window.confirm("Obrisati dijete i sve njegove mjesečne uplate? Gotovinski dnevnik i stanja blagajne ostaju sačuvani.")) return;
-  const personRef = doc(state.db, "groups", group.id, "people", personId);
-  const refs = new Map([[personRef.path, personRef]]);
-  const legacy = await getDocs(collection(state.db, "groups", group.id, "people", personId, "payments"));
-  legacy.docs.forEach((item) => refs.set(item.ref.path, item.ref));
-  const payments = await getDocs(query(collectionGroup(state.db, "payments"), where("personId", "==", personId)));
-  payments.docs
-    .filter((item) => item.ref.path.startsWith(`groups/${group.id}/monthlyPayments/`))
-    .forEach((item) => refs.set(item.ref.path, item.ref));
-  await deleteRefs([...refs.values()]);
-  await loadGroupData();
+  if (!window.confirm("Obrisati dijete i sve njegove uplate? Evidentirana gotovina biće umanjena kod trenera ili blagajne; korekcije ostaju u dnevniku.")) return;
+  let stage = "učitavanju starih uplata";
+  try {
+    const personRef = doc(state.db, "groups", group.id, "people", personId);
+    const refs = new Map([[personRef.path, personRef]]);
+    const legacy = await getDocs(collection(state.db, "groups", group.id, "people", personId, "payments"));
+    const paymentDocs = new Map(legacy.docs.map((item) => [item.ref.path, item]));
+    stage = "traženju mjesečnih uplata";
+    const payments = await getDocs(query(collectionGroup(state.db, "payments"), where("personId", "==", personId)));
+    payments.docs
+      .filter((item) => item.ref.path.startsWith(`groups/${group.id}/monthlyPayments/`))
+      .forEach((item) => paymentDocs.set(item.ref.path, item));
+    stage = "ispravljanju gotovinskih stanja";
+    await deletePaymentSnapshots([...paymentDocs.values()], { groupId: group.id, personId });
+    stage = "brisanju djeteta i uplata";
+    await deleteRefs([...refs.values()]);
+    stage = "osvježavanju grupe";
+    await Promise.all([loadGroupData(), loadCashData()]);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`Greška pri ${stage}: ${detail}`);
+  }
 }
 
 async function deletePayment(personId) {
   const group = currentGroup();
   if (!group || !state.payments.has(personId)) return;
-  if (!window.confirm(`Obrisati uplatu za ${state.month}? Gotovinski dnevnik i stanje blagajne ostaju sačuvani.`)) return;
-  await deleteDoc(doc(state.db, "groups", group.id, "monthlyPayments", state.month, "payments", personId));
-  await loadGroupData();
+  if (!window.confirm(`Obrisati uplatu za ${state.month}? Gotovina će biti umanjena kod trenera ili blagajne, a korekcija će ostati u dnevniku.`)) return;
+  const paymentRef = doc(state.db, "groups", group.id, "monthlyPayments", state.month, "payments", personId);
+  await deleteCashPayment(state.db, {
+    uid: state.user.uid,
+    paymentRef,
+    cashierUid: state.users.find((user) => user.role === "cashier")?.id || null,
+    groupId: group.id,
+    month: state.month,
+    personId,
+  });
+  await Promise.all([loadGroupData(), loadCashData()]);
 }
 
 async function deleteGroup(groupId) {
   const group = state.groups.find((item) => item.id === groupId);
-  if (!group || !window.confirm(`Obrisati grupu „${group.name}“, djecu i mjesečne uplate? Gotovinski dnevnik i stanja blagajne ostaju sačuvani.`)) return;
+  if (!group || !window.confirm(`Obrisati grupu „${group.name}“, djecu i sve mjesečne uplate? Evidentirana gotovina biće umanjena kod trenera ili blagajne; korekcije ostaju u dnevniku.`)) return;
   const base = doc(state.db, "groups", groupId);
   const refs = new Map([[base.path, base]]);
+  const paymentDocs = new Map();
   const people = await getDocs(collection(state.db, "groups", groupId, "people"));
   people.docs.forEach((person) => refs.set(person.ref.path, person.ref));
   for (const person of people.docs) {
     const legacy = await getDocs(collection(state.db, "groups", groupId, "people", person.id, "payments"));
-    legacy.docs.forEach((payment) => refs.set(payment.ref.path, payment.ref));
+    legacy.docs.forEach((payment) => paymentDocs.set(payment.ref.path, payment));
   }
   const allPayments = await getDocs(query(collectionGroup(state.db, "payments"), where("groupId", "==", groupId)));
   allPayments.docs
     .filter((payment) => payment.ref.path.startsWith(`groups/${groupId}/monthlyPayments/`))
-    .forEach((payment) => refs.set(payment.ref.path, payment.ref));
+    .forEach((payment) => paymentDocs.set(payment.ref.path, payment));
   const months = await getDocs(collection(state.db, "groups", groupId, "monthlyPayments"));
   for (const month of months.docs) {
     refs.set(month.ref.path, month.ref);
     const payments = await getDocs(collection(state.db, "groups", groupId, "monthlyPayments", month.id, "payments"));
-    payments.docs.forEach((payment) => refs.set(payment.ref.path, payment.ref));
+    payments.docs.forEach((payment) => paymentDocs.set(payment.ref.path, payment));
   }
   for (const user of state.users) {
     const assignment = assignmentRef(user.id, groupId);
     if ((await getDoc(assignment)).exists()) refs.set(assignment.path, assignment);
   }
+  await deletePaymentSnapshots([...paymentDocs.values()], { groupId });
   await deleteRefs([...refs.values()]);
   state.selectedGroupId = null;
   await loadAdminData();
+}
+
+async function deletePaymentSnapshots(payments, { groupId, personId: defaultPersonId = null }) {
+  const cashierUid = state.users.find((user) => user.role === "cashier")?.id || null;
+  for (const payment of payments) {
+    const segments = payment.ref.path.split("/");
+    const isMonthlyPayment = segments[2] === "monthlyPayments";
+    await deleteCashPayment(state.db, {
+      uid: state.user.uid,
+      paymentRef: payment.ref,
+      cashierUid,
+      groupId: payment.get("groupId") || groupId,
+      month: payment.get("month") || (isMonthlyPayment ? segments[3] : segments[5]),
+      personId: payment.get("personId") || defaultPersonId || (isMonthlyPayment ? segments[5] : segments[3]),
+    });
+  }
 }
 
 async function deleteUserProfile(userId) {
@@ -1183,6 +1346,14 @@ root.addEventListener("click", async (event) => {
       break;
     case "load-cash-history":
       await withBusy(loadCashHistory);
+      break;
+    case "new-cash-disbursement":
+      if (!["admin", "cashier"].includes(state.profile.role) || !cashDisbursementAccounts().length) break;
+      state.modal = { type: "cash-disbursement" };
+      render();
+      break;
+    case "reset-cash-account":
+      await withBusy(() => resetCashAccount(id));
       break;
     case "select-group":
       state.selectedGroupId = id;
@@ -1334,6 +1505,7 @@ root.addEventListener("submit", async (event) => {
     if (operation === "resolve-discrepancy") await resolveDiscrepancy(data);
     if (operation === "settle-discrepancy") await settleDiscrepancy(data);
     if (operation === "opening-balance") await setOpeningBalance(data);
+    if (operation === "cash-disbursement") await saveCashDisbursement(data);
   });
 });
 
